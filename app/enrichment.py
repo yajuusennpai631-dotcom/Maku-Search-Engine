@@ -11,10 +11,10 @@ _NUM_PERM = 64
 _SHINGLE_SIZE = 3
 
 
-def detect_language(text: str) -> tuple[str, float]:
+def detect_language(text: str, min_length: int = 20) -> tuple[str, float]:
     global _detector
     sample = " ".join(text.split())[:10000]
-    if len(sample) < 20:
+    if len(sample) < min_length:
         return "und", 0.0
     if _detector is None:
         _detector = (
@@ -45,7 +45,7 @@ def _minhash(text: str) -> MinHash | None:
     return signature
 
 
-def find_near_duplicate(db, content: str, language: str) -> int | None:
+def find_near_duplicate(\n    db, content: str, language: str, exclude_id: int | None = None\n) -> int | None:
     if language == "und":
         return None
     current = _minhash(content)
@@ -54,11 +54,11 @@ def find_near_duplicate(db, content: str, language: str) -> int | None:
     rows = db.execute(
         """
         SELECT id, content FROM pages
-        WHERE language=? AND length(content)>=?
+        WHERE language=? AND length(content)>=? AND id != COALESCE(?, -1)
         ORDER BY fetched_at DESC
         LIMIT 50
         """,
-        (language, _SHINGLE_SIZE),
+        (language, _SHINGLE_SIZE, exclude_id),
     ).fetchall()
     for row in rows:
         candidate = _minhash(row["content"])
