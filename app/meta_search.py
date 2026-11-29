@@ -114,10 +114,14 @@ async def search(query: str, limit: int) -> list[dict]:
             follow_redirects=False,
             headers={"User-Agent": "MakuSearch/0.1"},
         ) as client:
-            response = await client.get(
-                endpoint,
-                params={"q": query, "format": "json"},
-            )
+            params = {"q": query, "format": "json"}
+            if any(
+                chr(0x3040) <= char <= chr(0x30ff)
+                or chr(0x3400) <= char <= chr(0x9fff)
+                for char in query
+            ):
+                params["language"] = "ja-JP"
+            response = await client.get(endpoint, params=params)
             response.raise_for_status()
             payload = response.json()
     except (httpx.HTTPError, ValueError) as exc:
