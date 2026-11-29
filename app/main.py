@@ -546,7 +546,7 @@ def search_row_score(
     freshness = max(0.0, 1.0 - min(age_days, 365.0) / 365.0)
     bm25_score = min(1.0, max(0.0, -float(row["rank"])) * 100.0)
     language_adjustment = 0.0
-    if query_language != "und":
+    if query_language != "und" and row["language_confidence"] >= 0.55:
         language_adjustment = 0.10 if row["language"] == query_language else -0.08
     return (
         coverage * 0.45
@@ -571,7 +571,7 @@ def search_internal(query: str, limit: int) -> tuple[list[dict], str]:
                     """
                     SELECT p.id, p.title, COALESCE(p.canonical_url, p.url) AS url,
                            p.description, p.content, p.fetched_at, p.language,
-                           bm25(pages_fts, 5.0, 2.0, 1.0, 3.0) AS rank
+                           p.language_confidence, bm25(pages_fts, 5.0, 2.0, 1.0, 3.0) AS rank
                     FROM pages_fts
                     JOIN pages AS p ON p.id = pages_fts.rowid
                     WHERE pages_fts MATCH ?
@@ -597,6 +597,7 @@ def search_internal(query: str, limit: int) -> tuple[list[dict], str]:
                             """
                             SELECT p.id, p.title, COALESCE(p.canonical_url, p.url) AS url,
                                    p.description, p.content, p.fetched_at, p.language,
+                                   p.language_confidence,
                                    bm25(pages_fts, 5.0, 2.0, 1.0, 3.0) AS rank
                             FROM pages_fts
                             JOIN pages AS p ON p.id = pages_fts.rowid
@@ -618,7 +619,8 @@ def search_internal(query: str, limit: int) -> tuple[list[dict], str]:
             rows = db.execute(
                 """
                 SELECT id, title, COALESCE(canonical_url, url) AS url,
-                       description, content, fetched_at, language, 0.0 AS rank
+                       description, content, fetched_at, language,
+                       language_confidence, 0.0 AS rank
                 FROM pages
                 WHERE title LIKE ? OR description LIKE ? OR content LIKE ?
                 ORDER BY fetched_at DESC
@@ -630,7 +632,9 @@ def search_internal(query: str, limit: int) -> tuple[list[dict], str]:
                 search_mode = "substring"
 
         grams = search_ngrams(query) or [query.casefold()]
-        query_language, _ = enrichment.detect_language(query, min_length=2)
+        query_language, query_confidence = enrichment.detect_language(query, min_length=2)
+        if query_confidence < 0.55:
+            query_language = "und"
         ranked_rows = sorted(
             rows,
             key=lambda row: (
