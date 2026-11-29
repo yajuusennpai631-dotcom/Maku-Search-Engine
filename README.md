@@ -7,7 +7,8 @@ A lightweight, self-hostable web-page index and search API designed for AI agent
 - Fetch a single public HTML page by URL and index it in SQLite.
 - Register crawler seed URLs in a deduplicated SQLite frontier.
 - Track crawl queue states, priorities, leases, and per-domain pacing.
-- Automatically retrieve and cache robots.txt rules and sitemap declarations.\n- Discover URLs from XML sitemaps, RSS/Atom feeds, and HTML links.
+- Automatically retrieve and cache robots.txt rules and sitemap declarations.
+- Discover URLs from XML sitemaps, RSS/Atom feeds, and HTML links.
 - Extract the page title, description, and readable body text.
 - Search indexed pages with SQLite FTS5's trigram tokenizer.
 - Return compact JSON search results.
@@ -41,7 +42,8 @@ The local database is created at `data/makusearch.db`. If `/data` exists, the ap
 - `GET /api/v1/pages/{id}` — retrieve an indexed page
 - `GET /api/v1/stats` — index and search counts
 - `POST /api/v1/crawler/seed` — enqueue a seed URL (requires `X-API-Key`)
-- `GET /api/v1/crawler/stats` — crawler queue statistics (requires `X-API-Key`)\n- `POST /api/v1/crawler/discover` — discover URLs from a seed page, sitemaps, and feeds (requires `X-API-Key`)
+- `GET /api/v1/crawler/stats` — crawler queue statistics (requires `X-API-Key`)
+- `POST /api/v1/crawler/discover` — discover URLs from a seed page, sitemaps, and feeds (requires `X-API-Key`)
 - `GET /docs` — interactive API documentation
 
 Set `MAKUSEARCH_API_KEY` before using the ingestion endpoint. Send the same value in the `X-API-Key` header. Search and read endpoints are public in this initial version.
