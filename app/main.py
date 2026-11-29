@@ -7,6 +7,7 @@ import socket
 import sqlite3
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
@@ -15,7 +16,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 from selectolax.parser import HTMLParser
 
-from app import crawler
+from app import crawler, meta_search
 
 
 APP_NAME = "MakuSearch"
@@ -454,18 +455,7 @@ def search_row_score(row: sqlite3.Row, grams: list[str], query: str) -> float:
     )
 
 
-@app.get("/api/v1/search")
-async def search(
-    q: str = Query(min_length=1, max_length=200),
-    limit: int = Query(default=10, ge=1, le=50),
-):
-    import time
-
-    started = time.perf_counter()
-    query = " ".join(q.split())
-    if not query:
-        raise HTTPException(status_code=400, detail="Search query must not be empty")
-
+def search_internal(query: str, limit: int) -> tuple[list[dict], str]:
     with connect_db() as db:
         rows = []
         search_mode = "exact"
@@ -543,7 +533,6 @@ async def search(
             ),
             reverse=True,
         )[:limit]
-
         results = [
             {
                 "title": row["title"],
@@ -552,21 +541,110 @@ async def search(
                 "snippet": make_snippet(row["content"], row["description"], query),
                 "fetched_at": row["fetched_at"],
                 "score": round(search_row_score(row, grams, query), 6),
+                "source": "internal",
+                "sources": ["internal"],
             }
             for row in ranked_rows
         ]
-        elapsed_ms = (time.perf_counter() - started) * 1000
+    return results, search_mode
+
+
+def merge_search_results(internal: list[dict], external: list[dict], limit: int) -> list[dict]:
+    merged = []
+    by_url = {}
+    max_length = max(len(internal), len(external))
+    for index in range(max_length):
+        for source_results in (internal, external):
+            if index >= len(source_results):
+                continue
+            item = dict(source_results[index])
+            existing_index = by_url.get(item["url"])
+            if existing_index is not None:
+                existing = merged[existing_index]
+                sources = list(dict.fromkeys(existing.get("sources", []) + item.get("sources", [])))
+                existing["sources"] = sources
+                existing["source"] = "hybrid"
+                continue
+            by_url[item["url"]] = len(merged)
+            merged.append(item)
+            if len(merged) >= limit:
+                return merged
+    return merged
+
+
+@app.get("/api/v1/search")
+async def search(
+    q: str = Query(min_length=1, max_length=200),
+    limit: int = Query(default=10, ge=1, le=50),
+    mode: Literal["internal", "meta", "hybrid", "auto"] = Query(default="internal"),
+):
+    import time
+
+    started = time.perf_counter()
+    query = " ".join(q.split())
+    if not query:
+        raise HTTPException(status_code=400, detail="Search query must not be empty")
+
+    internal_results = []
+    external_results = []
+    internal_mode = "not_used"
+    external_error = None
+    actual_mode = mode
+
+    if mode != "meta":
+        internal_results, internal_mode = search_internal(query, limit)
+
+    should_search_meta = mode in {"meta", "hybrid"}
+    if mode == "auto":
+        try:
+            minimum_results = int(os.getenv("AUTO_META_MIN_RESULTS", "5"))
+        except ValueError:
+            minimum_results = 5
+        minimum_results = min(limit, max(1, minimum_results))
+        should_search_meta = len(internal_results) < minimum_results
+
+    if should_search_meta:
+        try:
+            external_results = await meta_search.search(query, limit)
+        except meta_search.MetaSearchError as exc:
+            external_error = str(exc)
+            if mode == "meta":
+                raise HTTPException(status_code=502, detail=external_error) from exc
+
+    if mode == "internal":
+        results = internal_results
+    elif mode == "meta":
+        results = external_results
+    elif mode == "hybrid":
+        results = merge_search_results(internal_results, external_results, limit)
+    elif should_search_meta:
+        results = merge_search_results(internal_results, external_results, limit)
+        if external_results:
+            actual_mode = "auto_hybrid"
+        else:
+            actual_mode = "auto_internal"
+    else:
+        results = internal_results
+        actual_mode = "auto_internal"
+
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    with connect_db() as db:
         db.execute(
             "INSERT INTO search_logs(query, result_count, elapsed_ms, created_at) VALUES (?, ?, ?, ?)",
             (query, len(results), elapsed_ms, datetime.now(timezone.utc).isoformat()),
         )
+
     return {
         "query": query,
         "results": results,
         "meta": {
             "result_count": len(results),
             "search_time_ms": round(elapsed_ms, 2),
-            "search_mode": search_mode,
+            "mode": mode,
+            "search_mode": actual_mode if mode != "internal" else internal_mode,
+            "internal_count": len(internal_results),
+            "external_count": len(external_results),
+            "external_error": external_error,
         },
     }
 
