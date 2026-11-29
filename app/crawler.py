@@ -267,6 +267,8 @@ async def fetch_resource(
     accept: str,
     db: sqlite3.Connection | None = None,
     respect_robots: bool = False,
+    request_headers: dict[str, str] | None = None,
+    response_metadata: dict[str, str] | None = None,
 ) -> tuple[str, int, str, str]:
     current_url = normalize_url(start_url)
     for redirect_count in range(MAX_REDIRECTS + 1):
@@ -281,7 +283,7 @@ async def fetch_resource(
             async with client.stream(
                 "GET",
                 current_url,
-                headers={"Accept": accept},
+                headers={"Accept": accept, **(request_headers or {})},
                 follow_redirects=False,
             ) as response:
                 if response.is_redirect:
@@ -291,6 +293,12 @@ async def fetch_resource(
                     current_url = normalize_url(urljoin(current_url, location))
                     continue
                 content_type = response.headers.get("content-type", "").lower()
+                if response_metadata is not None:
+                    for key in ("etag", "last-modified"):
+                        if key in response.headers:
+                            response_metadata[key] = response.headers[key]
+                if response.status_code == 304:
+                    return current_url, 304, content_type, ""
                 if response.status_code >= 400:
                     return current_url, response.status_code, content_type, ""
                 chunks: list[bytes] = []
