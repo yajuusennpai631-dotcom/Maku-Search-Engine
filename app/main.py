@@ -105,6 +105,10 @@ class CrawlerDiscoverRequest(BaseModel):
     max_urls: int = Field(default=100, ge=1, le=300)
 
 
+class CrawlerRunRequest(BaseModel):
+    batch_size: int = Field(default=1, ge=1, le=10)
+
+
 class SearchResult(BaseModel):
     title: str
     url: str
@@ -207,9 +211,23 @@ def extract_page(html: str) -> tuple[str, str, str]:
     parser = HTMLParser(html)
     title_node = parser.css_first("title")
     description_node = parser.css_first('meta[name="description"]')
+    if description_node is None:
+        description_node = parser.css_first('meta[property="og:description"]')
     title = title_node.text(strip=True) if title_node else ""
-    description = description_node.attributes.get("content", "").strip() if description_node else ""
-    body = parser.css_first("body")
+    if not title:
+        og_title = parser.css_first('meta[property="og:title"]')
+        title = og_title.attributes.get("content", "").strip() if og_title else ""
+    description = (
+        description_node.attributes.get("content", "").strip()
+        if description_node else ""
+    )
+    for node in parser.css(
+        "script, style, noscript, template, svg, nav, header, footer, aside, "
+        "form, iframe, button"
+    ):
+        node.decompose()
+    main_content = parser.css_first("main") or parser.css_first("article")
+    body = main_content or parser.css_first("body")
     content = body.text(separator=" ", strip=True) if body else parser.text(separator=" ", strip=True)
     content = " ".join(content.split())
     if len(content) > 500_000:
@@ -409,6 +427,94 @@ async def discover_crawler_urls(request: CrawlerDiscoverRequest):
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     finally:
         db.close()
+
+
+@app.post("/api/v1/crawler/run", dependencies=[Depends(require_api_key)])
+async def run_crawler(request: CrawlerRunRequest):
+    processed = []
+    for _ in range(request.batch_size):
+        with connect_db() as db:
+            item = crawler.claim_next_url(db)
+            if item is None:
+                break
+            try:
+                timeout = httpx.Timeout(REQUEST_TIMEOUT)
+                limits = httpx.Limits(max_connections=2, max_keepalive_connections=1)
+                async with httpx.AsyncClient(
+                    timeout=timeout,
+                    limits=limits,
+                    follow_redirects=False,
+                    headers={"User-Agent": USER_AGENT},
+                ) as client:
+                    robots_txt, _ = await crawler.get_robots(client, db, item["url"])
+                    if not crawler.robots_allows(
+                        robots_txt, item["url"], crawler.CRAWLER_USER_AGENT
+                    ):
+                        crawler.set_url_state(
+                            db, item["id"], "blocked", "Disallowed by robots.txt"
+                        )
+                        processed.append({"url": item["url"], "status": "blocked"})
+                        continue
+
+                    final_url, status, content_type, html = await crawler.fetch_resource(
+                        client, item["url"], "text/html,application/xhtml+xml"
+                    )
+                    if status in (401, 403):
+                        crawler.set_url_state(
+                            db, item["id"], "blocked", f"HTTP {status}"
+                        )
+                        processed.append({"url": item["url"], "status": "blocked"})
+                        continue
+                    if status in (404, 410):
+                        crawler.set_url_state(
+                            db, item["id"], "skipped", f"HTTP {status}"
+                        )
+                        processed.append({"url": item["url"], "status": "skipped"})
+                        continue
+                    if status == 429 or status >= 500:
+                        crawler.finish_url(
+                            db, item["id"], False, f"HTTP {status}",
+                            retry_delay_seconds=300,
+                        )
+                        processed.append({"url": item["url"], "status": "retry_wait"})
+                        continue
+                    if status >= 400:
+                        crawler.set_url_state(
+                            db, item["id"], "skipped", f"HTTP {status}"
+                        )
+                        processed.append({"url": item["url"], "status": "skipped"})
+                        continue
+                    if "text/html" not in content_type and "application/xhtml+xml" not in content_type:
+                        crawler.set_url_state(
+                            db, item["id"], "skipped", "Response was not HTML"
+                        )
+                        processed.append({"url": item["url"], "status": "skipped"})
+                        continue
+
+                    title, description, content = extract_page(html)
+                    if not content:
+                        crawler.set_url_state(
+                            db, item["id"], "skipped", "No readable page content"
+                        )
+                        processed.append({"url": item["url"], "status": "skipped"})
+                        continue
+
+                    indexed = save_page(final_url, title, description, content)
+                    crawler.finish_url(db, item["id"], True)
+                    processed.append({
+                        "url": final_url,
+                        "status": "indexed",
+                        "page_id": indexed["id"],
+                        "title": indexed["title"],
+                    })
+            except ValueError as exc:
+                crawler.finish_url(db, item["id"], False, str(exc))
+                processed.append({
+                    "url": item["url"],
+                    "status": "retry_wait" if item["attempts"] < 2 else "failed",
+                    "error": str(exc),
+                })
+    return {"processed": len(processed), "results": processed}
 
 
 @app.get("/api/v1/crawler/stats", dependencies=[Depends(require_api_key)])
