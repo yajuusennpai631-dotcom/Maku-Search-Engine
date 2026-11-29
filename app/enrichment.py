@@ -67,3 +67,27 @@ def find_near_duplicate(
         if candidate is not None and current.jaccard(candidate) >= 0.92:
             return int(row["id"])
     return None
+
+
+def content_quality_adjustment(title: str, content: str) -> float:
+    if len(content) < 100:
+        return -0.15
+    if len(content) < 250:
+        return -0.08
+
+    scripts = set()
+    for character in content:
+        if not character.isalpha():
+            continue
+        try:
+            scripts.add(unicodedata.name(character).split(" ", 1)[0])
+        except ValueError:
+            continue
+        if len(scripts) >= 4:
+            break
+
+    if len(scripts) >= 4 and len(content) <= 12000:
+        return -0.22
+    if len(scripts) >= 3 and len(content) <= 4000:
+        return -0.12
+    return 0.0
