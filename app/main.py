@@ -446,18 +446,12 @@ async def run_crawler(request: CrawlerRunRequest):
                     follow_redirects=False,
                     headers={"User-Agent": USER_AGENT},
                 ) as client:
-                    robots_txt, _ = await crawler.get_robots(client, db, item["url"])
-                    if not crawler.robots_allows(
-                        robots_txt, item["url"], crawler.CRAWLER_USER_AGENT
-                    ):
-                        crawler.set_url_state(
-                            db, item["id"], "blocked", "Disallowed by robots.txt"
-                        )
-                        processed.append({"url": item["url"], "status": "blocked"})
-                        continue
-
                     final_url, status, content_type, html = await crawler.fetch_resource(
-                        client, item["url"], "text/html,application/xhtml+xml"
+                        client,
+                        item["url"],
+                        "text/html,application/xhtml+xml",
+                        db=db,
+                        respect_robots=True,
                     )
                     if status in (401, 403):
                         crawler.set_url_state(
@@ -507,6 +501,9 @@ async def run_crawler(request: CrawlerRunRequest):
                         "page_id": indexed["id"],
                         "title": indexed["title"],
                     })
+            except crawler.RobotsDisallowed as exc:
+                crawler.set_url_state(db, item["id"], "blocked", str(exc))
+                processed.append({"url": item["url"], "status": "blocked"})
             except ValueError as exc:
                 crawler.finish_url(db, item["id"], False, str(exc))
                 processed.append({
