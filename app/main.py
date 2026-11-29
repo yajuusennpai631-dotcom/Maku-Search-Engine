@@ -55,7 +55,11 @@ def initialize_database() -> None:
                 description TEXT NOT NULL DEFAULT '',
                 content TEXT NOT NULL DEFAULT '',
                 content_hash TEXT NOT NULL DEFAULT '',
-                fetched_at TEXT NOT NULL
+                fetched_at TEXT NOT NULL,
+                canonical_url TEXT,
+                etag TEXT,
+                last_modified TEXT,
+                last_checked_at TEXT
             )
             """
         )
@@ -64,6 +68,14 @@ def initialize_database() -> None:
             CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts
             USING fts5(title, description, content, url, tokenize='trigram')
             """
+        )
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(pages)")}
+        for column in ("canonical_url", "etag", "last_modified", "last_checked_at"):
+            if column not in columns:
+                db.execute(f"ALTER TABLE pages ADD COLUMN {column} TEXT")
+        db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_pages_canonical_url "
+            "ON pages(canonical_url) WHERE canonical_url IS NOT NULL"
         )
         crawler.initialize_schema(db)
         db.execute(
@@ -207,6 +219,20 @@ async def download_html(start_url: str) -> tuple[str, str]:
     raise HTTPException(status_code=502, detail="Redirect limit exceeded")
 
 
+def extract_canonical_url(html: str, base_url: str) -> str | None:
+    parser = HTMLParser(html)
+    node = parser.css_first('link[rel~="canonical"][href]')
+    if node is None:
+        return None
+    try:
+        canonical = crawler.normalize_url(urljoin(base_url, node.attributes["href"]))
+    except ValueError:
+        return None
+    if urlsplit(canonical).hostname != urlsplit(base_url).hostname:
+        return None
+    return canonical
+
+
 def extract_page(html: str) -> tuple[str, str, str]:
     parser = HTMLParser(html)
     title_node = parser.css_first("title")
@@ -235,37 +261,56 @@ def extract_page(html: str) -> tuple[str, str, str]:
     return title[:1000], description[:3000], content
 
 
-def save_page(url: str, title: str, description: str, content: str) -> dict:
+def save_page(
+    url: str,
+    title: str,
+    description: str,
+    content: str,
+    canonical_url: str | None = None,
+    etag: str | None = None,
+    last_modified: str | None = None,
+) -> dict:
     import hashlib
 
     fetched_at = datetime.now(timezone.utc).isoformat()
     content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    canonical = canonical_url or url
     with connect_db() as db:
-        existing = db.execute("SELECT id FROM pages WHERE url = ?", (url,)).fetchone()
+        existing = db.execute(
+            "SELECT id FROM pages WHERE url = ? OR canonical_url = ? LIMIT 1",
+            (canonical, canonical),
+        ).fetchone()
         if existing:
             page_id = existing["id"]
             db.execute(
                 """
-                UPDATE pages SET title=?, description=?, content=?, content_hash=?, fetched_at=?
+                UPDATE pages
+                SET url=?, canonical_url=?, title=?, description=?, content=?,
+                    content_hash=?, fetched_at=?, etag=?, last_modified=?,
+                    last_checked_at=?
                 WHERE id=?
                 """,
-                (title, description, content, content_hash, fetched_at, page_id),
+                (canonical, canonical, title, description, content, content_hash,
+                 fetched_at, etag, last_modified, fetched_at, page_id),
             )
             db.execute("DELETE FROM pages_fts WHERE rowid = ?", (page_id,))
         else:
             cursor = db.execute(
                 """
-                INSERT INTO pages(url, title, description, content, content_hash, fetched_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO pages(
+                    url, title, description, content, content_hash, fetched_at,
+                    canonical_url, etag, last_modified, last_checked_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (url, title, description, content, content_hash, fetched_at),
+                (canonical, title, description, content, content_hash, fetched_at,
+                 canonical, etag, last_modified, fetched_at),
             )
             page_id = cursor.lastrowid
         db.execute(
             "INSERT INTO pages_fts(rowid, title, description, content, url) VALUES (?, ?, ?, ?, ?)",
-            (page_id, title, description, content, url),
+            (page_id, title, description, content, canonical),
         )
-    return {"id": page_id, "url": url, "title": title, "fetched_at": fetched_at}
+    return {"id": page_id, "url": canonical, "title": title, "fetched_at": fetched_at}
 
 
 @asynccontextmanager
