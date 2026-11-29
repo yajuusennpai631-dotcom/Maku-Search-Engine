@@ -17,6 +17,8 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 from selectolax.parser import HTMLParser
 
+import trafilatura
+
 from app import crawler, enrichment, groq_rerank, meta_search
 
 
