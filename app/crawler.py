@@ -14,6 +14,10 @@ from selectolax.parser import HTMLParser
 
 
 CRAWLER_USER_AGENT = "MakuSearchBot"
+
+
+class RobotsDisallowed(ValueError):
+    pass
 MAX_RESOURCE_BYTES = 2 * 1024 * 1024
 MAX_REDIRECTS = 5
 ROBOTS_CACHE_SECONDS = 86400
@@ -261,10 +265,18 @@ async def fetch_resource(
     client: httpx.AsyncClient,
     start_url: str,
     accept: str,
+    db: sqlite3.Connection | None = None,
+    respect_robots: bool = False,
 ) -> tuple[str, int, str, str]:
     current_url = normalize_url(start_url)
     for redirect_count in range(MAX_REDIRECTS + 1):
         await validate_public_host(current_url)
+        if respect_robots:
+            if db is None:
+                raise ValueError("Database connection is required for robots checks")
+            robots_txt, _ = await get_robots(client, db, current_url)
+            if not robots_allows(robots_txt, current_url, CRAWLER_USER_AGENT):
+                raise RobotsDisallowed("Disallowed by robots.txt")
         try:
             async with client.stream(
                 "GET",
