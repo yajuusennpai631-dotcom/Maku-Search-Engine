@@ -281,12 +281,27 @@ def save_page(
     content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
     canonical = canonical_url or url
     with connect_db() as db:
-        existing = db.execute(
-            "SELECT id FROM pages WHERE url = ? OR canonical_url = ? LIMIT 1",
-            (canonical, canonical),
-        ).fetchone()
-        if existing:
-            page_id = existing["id"]
+        existing_rows = db.execute(
+            """
+            SELECT id FROM pages
+            WHERE url IN (?, ?) OR canonical_url = ?
+            ORDER BY CASE WHEN canonical_url = ? THEN 0 ELSE 1 END
+            """,
+            (url, canonical, canonical, canonical),
+        ).fetchall()
+        if existing_rows:
+            page_id = existing_rows[0]["id"]
+            duplicate_ids = [row["id"] for row in existing_rows[1:]]
+            if duplicate_ids:
+                placeholders = ",".join("?" for _ in duplicate_ids)
+                db.execute(
+                    f"DELETE FROM pages_fts WHERE rowid IN ({placeholders})",
+                    duplicate_ids,
+                )
+                db.execute(
+                    f"DELETE FROM pages WHERE id IN ({placeholders})",
+                    duplicate_ids,
+                )
             db.execute(
                 """
                 UPDATE pages
