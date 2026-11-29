@@ -79,7 +79,7 @@ class MakuSearchCoreTests(unittest.TestCase):
         self.assertEqual(feeds, ["https://example.com/feed.xml"])
 
     def test_robots_parser_finds_sitemap_directive(self):
-        robots = "User-agent: *\\nSitemap: /sitemap.xml"
+        robots = "User-agent: *\nSitemap: /sitemap.xml"
         self.assertEqual(
             main.crawler.sitemap_urls_from_robots(robots, "https://example.com/"),
             ["https://example.com/sitemap.xml"],
