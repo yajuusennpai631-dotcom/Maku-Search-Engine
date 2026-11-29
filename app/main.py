@@ -470,7 +470,10 @@ async def run_crawler(request: CrawlerRunRequest):
                             db, item["id"], False, f"HTTP {status}",
                             retry_delay_seconds=300,
                         )
-                        processed.append({"url": item["url"], "status": "retry_wait"})
+                        processed.append({
+                            "url": item["url"],
+                            "status": "retry_wait" if item["attempts"] < 2 else "failed",
+                        })
                         continue
                     if status >= 400:
                         crawler.set_url_state(
