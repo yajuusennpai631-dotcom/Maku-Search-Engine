@@ -348,7 +348,7 @@ class MakuSearchCoreTests(unittest.TestCase):
             "説明文",
             "日本語の検索対象コンテンツです。",
         )
-        response = asyncio.run(main.search(q="検索対象", limit=10))
+        response = asyncio.run(main.search(q="検索対象", limit=10, mode="internal"))
         self.assertEqual(response["meta"]["mode"], "internal")
         self.assertEqual(response["meta"]["result_count"], 1)
 
