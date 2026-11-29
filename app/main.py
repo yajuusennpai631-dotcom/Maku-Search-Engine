@@ -295,7 +295,7 @@ def save_page(
                     last_checked_at=?
                 WHERE id=?
                 """,
-                (canonical, canonical, title, description, content, content_hash,
+                (url, canonical, title, description, content, content_hash,
                  fetched_at, etag, last_modified, fetched_at, page_id),
             )
             db.execute("DELETE FROM pages_fts WHERE rowid = ?", (page_id,))
@@ -307,7 +307,7 @@ def save_page(
                     canonical_url, etag, last_modified, last_checked_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (canonical, title, description, content, content_hash, fetched_at,
+                (url, title, description, content, content_hash, fetched_at,
                  canonical, etag, last_modified, fetched_at),
             )
             page_id = cursor.lastrowid
@@ -373,7 +373,7 @@ async def search(
             pattern = f"%{query}%"
             rows = db.execute(
                 """
-                SELECT id, title, url, description, content, fetched_at
+                SELECT id, title, COALESCE(canonical_url, url) AS url, description, content, fetched_at
                 FROM pages
                 WHERE title LIKE ? OR description LIKE ? OR content LIKE ?
                 ORDER BY fetched_at DESC LIMIT ?
@@ -396,7 +396,7 @@ async def search(
             try:
                 rows = db.execute(
                     """
-                    SELECT p.title, p.url, p.description, p.content, p.fetched_at,
+                    SELECT p.title, COALESCE(p.canonical_url, p.url) AS url, p.description, p.content, p.fetched_at,
                            bm25(pages_fts, 5.0, 2.0, 1.0, 3.0) AS rank
                     FROM pages_fts
                     JOIN pages AS p ON p.id = pages_fts.rowid
