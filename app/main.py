@@ -287,7 +287,7 @@ def extract_page(html: str) -> tuple[str, str, str]:
         extracted = None
     if extracted:
         extracted = " ".join(extracted.split())
-        if len(extracted) >= min(40, max(1, len(content) // 4)):
+        if len(extracted) >= 40:
             content = extracted
     if len(content) > 500_000:
         content = content[:500_000]
@@ -557,6 +557,7 @@ def search_row_score(
         + exact_title_bonus
         + exact_description_bonus
         + language_adjustment
+        + enrichment.content_quality_adjustment(row["title"], row["content"])
     )
 
 
