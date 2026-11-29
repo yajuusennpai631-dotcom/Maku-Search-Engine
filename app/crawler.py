@@ -238,6 +238,7 @@ def robots_allows(robots_txt: str, url: str, user_agent: str) -> bool:
     parser = RobotFileParser()
     parser.set_url(f"{urlsplit(url).scheme}://{urlsplit(url).netloc}/robots.txt")
     parser.parse(robots_txt.splitlines())
+    parser.modified()
     return parser.can_fetch(user_agent, url)
 
 
