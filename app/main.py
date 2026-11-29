@@ -596,7 +596,7 @@ def search_internal(query: str, limit: int) -> tuple[list[dict], str]:
                         rows = db.execute(
                             """
                             SELECT p.id, p.title, COALESCE(p.canonical_url, p.url) AS url,
-                                   p.description, p.content, p.fetched_at,
+                                   p.description, p.content, p.fetched_at, p.language,
                                    bm25(pages_fts, 5.0, 2.0, 1.0, 3.0) AS rank
                             FROM pages_fts
                             JOIN pages AS p ON p.id = pages_fts.rowid
