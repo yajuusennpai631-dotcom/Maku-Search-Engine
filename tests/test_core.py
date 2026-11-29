@@ -38,7 +38,7 @@ class MakuSearchCoreTests(unittest.TestCase):
         self.assertIsNone(second)
 
     def test_robots_rules_are_respected(self):
-        robots = "User-agent: MakuSearchBot\\nDisallow: /private\\nAllow: /private/public"
+        robots = "User-agent: MakuSearchBot\nDisallow: /private\nAllow: /private/public"
         self.assertFalse(main.crawler.robots_allows(
             robots, "https://example.com/private/data", "MakuSearchBot"
         ))
