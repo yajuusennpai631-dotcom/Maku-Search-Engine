@@ -106,7 +106,11 @@ def normalize_url(url: str) -> str:
         raise HTTPException(status_code=400, detail="Only HTTP and HTTPS URLs are supported")
     if not parsed.hostname or parsed.username or parsed.password:
         raise HTTPException(status_code=400, detail="Invalid URL")
-    if parsed.port not in (None, 80, 443):
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid URL port") from exc
+    if port not in (None, 80, 443):
         raise HTTPException(status_code=400, detail="Non-standard ports are not allowed")
     host = parsed.hostname.lower().rstrip(".")
     if not host or host == "localhost" or host.endswith(".localhost"):
