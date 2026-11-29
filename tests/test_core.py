@@ -284,6 +284,16 @@ class MakuSearchCoreTests(unittest.TestCase):
         self.assertEqual(response["meta"]["mode"], "internal")
         self.assertEqual(response["meta"]["result_count"], 1)
 
+    def test_meta_search_parser_rejects_private_ip_urls(self):
+        payload = {
+            "results": [
+                {"title": "ローカル", "url": "http://127.0.0.1/admin", "content": "除外"},
+                {"title": "公開", "url": "https://example.com/", "content": "採用"},
+            ]
+        }
+        results = main.meta_search.parse_results(payload, 10)
+        self.assertEqual([item["url"] for item in results], ["https://example.com/"])
+
 
 if __name__ == "__main__":
     unittest.main()
