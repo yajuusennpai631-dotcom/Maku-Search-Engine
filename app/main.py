@@ -491,13 +491,35 @@ async def run_crawler(request: CrawlerRunRequest):
                     follow_redirects=False,
                     headers={"User-Agent": USER_AGENT},
                 ) as client:
+                    with connect_db() as page_db:
+                        previous = page_db.execute(
+                            "SELECT etag, last_modified FROM pages WHERE url=?",
+                            (item["url"],),
+                        ).fetchone()
+                    conditional_headers = {}
+                    if previous and previous["etag"]:
+                        conditional_headers["If-None-Match"] = previous["etag"]
+                    if previous and previous["last_modified"]:
+                        conditional_headers["If-Modified-Since"] = previous["last_modified"]
+                    response_metadata = {}
                     final_url, status, content_type, html = await crawler.fetch_resource(
                         client,
                         item["url"],
                         "text/html,application/xhtml+xml",
                         db=db,
                         respect_robots=True,
+                        request_headers=conditional_headers,
+                        response_metadata=response_metadata,
                     )
+                    if status == 304:
+                        with connect_db() as page_db:
+                            page_db.execute(
+                                "UPDATE pages SET last_checked_at=? WHERE url=?",
+                                (datetime.now(timezone.utc).isoformat(), item["url"]),
+                            )
+                        crawler.finish_url(db, item["id"], True)
+                        processed.append({"url": item["url"], "status": "unchanged"})
+                        continue
                     if status in (401, 403):
                         crawler.set_url_state(
                             db, item["id"], "blocked", f"HTTP {status}"
@@ -541,7 +563,13 @@ async def run_crawler(request: CrawlerRunRequest):
                         processed.append({"url": item["url"], "status": "skipped"})
                         continue
 
-                    indexed = save_page(final_url, title, description, content)
+                    canonical_url = extract_canonical_url(html, final_url)
+                    indexed = save_page(
+                        final_url, title, description, content,
+                        canonical_url=canonical_url,
+                        etag=response_metadata.get("etag"),
+                        last_modified=response_metadata.get("last-modified"),
+                    )
                     crawler.finish_url(db, item["id"], True)
                     processed.append({
                         "url": final_url,
