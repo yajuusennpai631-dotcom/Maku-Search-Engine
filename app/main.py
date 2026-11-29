@@ -372,6 +372,88 @@ async def fetch_page(request: FetchRequest):
     return {"status": "indexed", **save_page(final_url, title, description, content)}
 
 
+def search_ngrams(query: str) -> list[str]:
+    grams = []
+    seen = set()
+    for token in query.split():
+        characters = list(token.casefold())
+        if len(characters) < 3:
+            continue
+        for index in range(len(characters) - 2):
+            gram = "".join(characters[index:index + 3])
+            if gram not in seen:
+                seen.add(gram)
+                grams.append(gram)
+    return grams
+
+
+def make_snippet(content: str, description: str, query: str, max_length: int = 240) -> str:
+    terms = [term for term in query.split() if term]
+    if len(query) >= 3:
+        terms.extend(search_ngrams(query))
+    terms = list(dict.fromkeys(terms))
+    sources = [content, description]
+    selected = ""
+    position = -1
+    for source in sources:
+        folded = source.casefold()
+        matches = [folded.find(term.casefold()) for term in terms]
+        matches = [match for match in matches if match >= 0]
+        if matches:
+            selected = source
+            position = min(matches)
+            break
+    if not selected:
+        selected = content or description
+    if len(selected) <= max_length:
+        return selected
+    if position < 0:
+        position = 0
+    start = max(0, position - max_length // 3)
+    end = min(len(selected), start + max_length)
+    if end - start < max_length:
+        start = max(0, end - max_length)
+    snippet = selected[start:end].strip()
+    if start > 0:
+        snippet = "…" + snippet
+    if end < len(selected):
+        snippet += "…"
+    return snippet
+
+
+def search_row_score(row: sqlite3.Row, grams: list[str], query: str) -> float:
+    title = row["title"].casefold()
+    description = row["description"].casefold()
+    content = row["content"].casefold()
+    total = max(1, len(grams))
+    title_matches = sum(gram in title for gram in grams)
+    description_matches = sum(gram in description for gram in grams)
+    content_matches = sum(gram in content for gram in grams)
+    coverage = min(1.0, (title_matches + description_matches + content_matches) / total)
+    title_coverage = title_matches / total
+    description_coverage = description_matches / total
+    exact_title_bonus = 0.12 if query.casefold() in title else 0.0
+    exact_description_bonus = 0.04 if query.casefold() in description else 0.0
+    try:
+        fetched_at = datetime.fromisoformat(row["fetched_at"])
+        if fetched_at.tzinfo is None:
+            fetched_at = fetched_at.replace(tzinfo=timezone.utc)
+        age_days = max(0.0, (datetime.now(timezone.utc) - fetched_at).total_seconds() / 86400)
+    except (TypeError, ValueError):
+        age_days = 365.0
+    freshness = max(0.0, 1.0 - min(age_days, 365.0) / 365.0)
+    bm25_score = min(1.0, max(0.0, -float(row["rank"])) * 100.0)
+    return (
+        coverage * 0.45
+        + title_coverage * 0.20
+        + description_coverage * 0.10
+        + freshness * 0.10
+        + bm25_score * 0.15
+        + exact_title_bonus
+        + exact_description_bonus
+    )
+
+
 @app.get("/api/v1/search")
 async def search(
     q: str = Query(min_length=1, max_length=200),
@@ -380,63 +462,99 @@ async def search(
     import time
 
     started = time.perf_counter()
-    query = q.strip()
+    query = " ".join(q.split())
     if not query:
         raise HTTPException(status_code=400, detail="Search query must not be empty")
+
     with connect_db() as db:
-        if len(query) < 3:
-            pattern = f"%{query}%"
-            rows = db.execute(
-                """
-                SELECT id, title, COALESCE(canonical_url, url) AS url, description, content, fetched_at
-                FROM pages
-                WHERE title LIKE ? OR description LIKE ? OR content LIKE ?
-                ORDER BY fetched_at DESC LIMIT ?
-                """,
-                (pattern, pattern, pattern, limit),
-            ).fetchall()
-            results = [
-                {
-                    "title": row["title"],
-                    "url": row["url"],
-                    "description": row["description"],
-                    "snippet": row["content"][:240],
-                    "fetched_at": row["fetched_at"],
-                    "score": 0.0,
-                }
-                for row in rows
-            ]
-        else:
-            match_query = '"' + query.replace('"', '""') + '"'
+        rows = []
+        search_mode = "exact"
+        if len(query) >= 3:
+            exact_query = '"' + query.replace('"', '""') + '"'
             try:
                 rows = db.execute(
                     """
-                    SELECT p.title, COALESCE(p.canonical_url, p.url) AS url, p.description, p.content, p.fetched_at,
+                    SELECT p.id, p.title, COALESCE(p.canonical_url, p.url) AS url,
+                           p.description, p.content, p.fetched_at,
                            bm25(pages_fts, 5.0, 2.0, 1.0, 3.0) AS rank
                     FROM pages_fts
                     JOIN pages AS p ON p.id = pages_fts.rowid
                     WHERE pages_fts MATCH ?
                     ORDER BY rank
-                    LIMIT ?
+                    LIMIT 200
                     """,
-                    (match_query, limit),
+                    (exact_query,),
                 ).fetchall()
             except sqlite3.OperationalError as exc:
                 raise HTTPException(
                     status_code=400,
                     detail="Search query could not be parsed",
                 ) from exc
-            results = [
-                {
-                    "title": row["title"],
-                    "url": row["url"],
-                    "description": row["description"],
-                    "snippet": row["content"][:240],
-                    "fetched_at": row["fetched_at"],
-                    "score": round(-float(row["rank"]), 6),
-                }
-                for row in rows
-            ]
+
+            if not rows:
+                grams = search_ngrams(query)
+                if grams:
+                    partial_query = " OR ".join(
+                        '"' + gram.replace('"', '""') + '"' for gram in grams
+                    )
+                    try:
+                        rows = db.execute(
+                            """
+                            SELECT p.id, p.title, COALESCE(p.canonical_url, p.url) AS url,
+                                   p.description, p.content, p.fetched_at,
+                                   bm25(pages_fts, 5.0, 2.0, 1.0, 3.0) AS rank
+                            FROM pages_fts
+                            JOIN pages AS p ON p.id = pages_fts.rowid
+                            WHERE pages_fts MATCH ?
+                            ORDER BY rank
+                            LIMIT 200
+                            """,
+                            (partial_query,),
+                        ).fetchall()
+                        search_mode = "partial"
+                    except sqlite3.OperationalError as exc:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Search query could not be parsed",
+                        ) from exc
+
+        if not rows:
+            pattern = f"%{query}%"
+            rows = db.execute(
+                """
+                SELECT id, title, COALESCE(canonical_url, url) AS url,
+                       description, content, fetched_at, 0.0 AS rank
+                FROM pages
+                WHERE title LIKE ? OR description LIKE ? OR content LIKE ?
+                ORDER BY fetched_at DESC
+                LIMIT 200
+                """,
+                (pattern, pattern, pattern),
+            ).fetchall()
+            if len(query) >= 3 and search_mode == "exact":
+                search_mode = "substring"
+
+        grams = search_ngrams(query) or [query.casefold()]
+        ranked_rows = sorted(
+            rows,
+            key=lambda row: (
+                search_row_score(row, grams, query),
+                row["fetched_at"],
+            ),
+            reverse=True,
+        )[:limit]
+
+        results = [
+            {
+                "title": row["title"],
+                "url": row["url"],
+                "description": row["description"],
+                "snippet": make_snippet(row["content"], row["description"], query),
+                "fetched_at": row["fetched_at"],
+                "score": round(search_row_score(row, grams, query), 6),
+            }
+            for row in ranked_rows
+        ]
         elapsed_ms = (time.perf_counter() - started) * 1000
         db.execute(
             "INSERT INTO search_logs(query, result_count, elapsed_ms, created_at) VALUES (?, ?, ?, ?)",
@@ -445,7 +563,11 @@ async def search(
     return {
         "query": query,
         "results": results,
-        "meta": {"result_count": len(results), "search_time_ms": round(elapsed_ms, 2)},
+        "meta": {
+            "result_count": len(results),
+            "search_time_ms": round(elapsed_ms, 2),
+            "search_mode": search_mode,
+        },
     }
 
 
