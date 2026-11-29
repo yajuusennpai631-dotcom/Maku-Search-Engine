@@ -168,6 +168,7 @@ class MakuSearchCoreTests(unittest.TestCase):
     def test_terminal_crawler_states_clear_processing_lease(self):
         with main.connect_db() as db:
             main.crawler.enqueue_url(db, "https://example.com/private")
+            db.commit()
             item = main.crawler.claim_next_url(db)
             main.crawler.set_url_state(
                 db, item["id"], "blocked", "Disallowed by robots.txt"
@@ -228,7 +229,7 @@ class MakuSearchCoreTests(unittest.TestCase):
             "説明文",
             "これは日本語の検索対象コンテンツです。",
         )
-        response = asyncio.run(main.search(q="検索対象", limit=10))
+        response = asyncio.run(main.search(q="検索対象", limit=10, mode="internal"))
         self.assertEqual(response["meta"]["result_count"], 1)
         self.assertEqual(response["results"][0]["url"], "https://example.com/")
 
@@ -249,7 +250,7 @@ class MakuSearchCoreTests(unittest.TestCase):
             "今日の天気",
             "広島市の天気予報を掲載しています。",
         )
-        response = asyncio.run(main.search(q="天気予報情報", limit=10))
+        response = asyncio.run(main.search(q="天気予報情報", limit=10, mode="internal"))
         self.assertEqual(response["meta"]["search_mode"], "partial")
         self.assertEqual(response["meta"]["result_count"], 1)
 
