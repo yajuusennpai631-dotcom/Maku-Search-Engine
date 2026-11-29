@@ -138,6 +138,42 @@ class MakuSearchCoreTests(unittest.TestCase):
         self.assertEqual(row["status"], "blocked")
         self.assertIsNone(row["locked_until"])
 
+    def test_canonical_url_merges_duplicate_pages(self):
+        first = main.save_page(
+            "https://example.com/article?ref=one",
+            "記事", "説明", "本文その一",
+            canonical_url="https://example.com/article",
+        )
+        second = main.save_page(
+            "https://example.com/article?ref=two",
+            "記事更新", "説明更新", "本文その二",
+            canonical_url="https://example.com/article",
+        )
+        with main.connect_db() as db:
+            rows = db.execute("SELECT id, url, title FROM pages").fetchall()
+            fts_count = db.execute("SELECT COUNT(*) FROM pages_fts").fetchone()[0]
+        self.assertEqual(first["id"], second["id"])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["url"], "https://example.com/article")
+        self.assertEqual(rows[0]["title"], "記事更新")
+        self.assertEqual(fts_count, 1)
+
+    def test_canonical_url_rejects_cross_domain(self):
+        canonical = main.extract_canonical_url(
+            '<link rel="canonical" href="https://other.example/article">',
+            "https://example.com/article",
+        )
+        self.assertIsNone(canonical)
+
+    def test_page_metadata_columns_are_migrated(self):
+        with main.connect_db() as db:
+            columns = {
+                row["name"] for row in db.execute("PRAGMA table_info(pages)").fetchall()
+            }
+        self.assertTrue(
+            {"canonical_url", "etag", "last_modified", "last_checked_at"} <= columns
+        )
+
     def test_saved_page_can_be_found_by_japanese_substring(self):
         main.save_page(
             "https://example.com/",
