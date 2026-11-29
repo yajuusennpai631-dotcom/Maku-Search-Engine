@@ -6,7 +6,7 @@ import os
 import socket
 import sqlite3
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
@@ -119,6 +119,11 @@ class CrawlerDiscoverRequest(BaseModel):
 
 class CrawlerRunRequest(BaseModel):
     batch_size: int = Field(default=1, ge=1, le=10)
+
+
+class PruneRequest(BaseModel):
+    older_than_days: int = Field(default=180, ge=30, le=3650)
+    limit: int = Field(default=500, ge=1, le=5000)
 
 
 class SearchResult(BaseModel):
@@ -588,6 +593,28 @@ async def run_crawler(request: CrawlerRunRequest):
                     "error": str(exc),
                 })
     return {"processed": len(processed), "results": processed}
+
+
+@app.post("/api/v1/maintenance/prune", dependencies=[Depends(require_api_key)])
+async def prune_index(request: PruneRequest):
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=request.older_than_days)).isoformat()
+    with connect_db() as db:
+        rows = db.execute(
+            "SELECT id FROM pages WHERE fetched_at < ? ORDER BY fetched_at ASC LIMIT ?",
+            (cutoff, request.limit),
+        ).fetchall()
+        page_ids = [row["id"] for row in rows]
+        if page_ids:
+            placeholders = ",".join("?" for _ in page_ids)
+            db.execute(
+                f"DELETE FROM pages_fts WHERE rowid IN ({placeholders})",
+                page_ids,
+            )
+            db.execute(
+                f"DELETE FROM pages WHERE id IN ({placeholders})",
+                page_ids,
+            )
+    return {"status": "completed", "deleted_pages": len(page_ids)}
 
 
 @app.get("/api/v1/crawler/stats", dependencies=[Depends(require_api_key)])
