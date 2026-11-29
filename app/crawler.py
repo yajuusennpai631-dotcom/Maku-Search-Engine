@@ -239,6 +239,12 @@ def robots_allows(robots_txt: str, url: str, user_agent: str) -> bool:
     parser.set_url(f"{urlsplit(url).scheme}://{urlsplit(url).netloc}/robots.txt")
     parser.parse(robots_txt.splitlines())
     parser.modified()
+    for entry in parser.entries:
+        entry.rulelines.sort(key=lambda rule: len(rule.path), reverse=True)
+    if parser.default_entry is not None:
+        parser.default_entry.rulelines.sort(
+            key=lambda rule: len(rule.path), reverse=True
+        )
     return parser.can_fetch(user_agent, url)
 
 
