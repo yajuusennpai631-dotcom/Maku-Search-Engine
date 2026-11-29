@@ -150,11 +150,11 @@ class MakuSearchCoreTests(unittest.TestCase):
             canonical_url="https://example.com/article",
         )
         with main.connect_db() as db:
-            rows = db.execute("SELECT id, url, title FROM pages").fetchall()
+            rows = db.execute("SELECT id, url, canonical_url, title FROM pages").fetchall()
             fts_count = db.execute("SELECT COUNT(*) FROM pages_fts").fetchone()[0]
         self.assertEqual(first["id"], second["id"])
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["url"], "https://example.com/article")
+        self.assertEqual(rows[0]["canonical_url"], "https://example.com/article")
         self.assertEqual(rows[0]["title"], "記事更新")
         self.assertEqual(fts_count, 1)
 
