@@ -78,7 +78,7 @@ def parse_results(payload: dict, limit: int) -> list[dict]:
             "fetched_at": "",
             "published_at": str(published) if published else "",
             "score": round(
-                max(0.0, 1 / (len(results) + 1) + enrichment.multilingual_navigation_penalty(
+                max(0.0, 1.0 - len(results) * 0.01 + enrichment.multilingual_navigation_penalty(
                     title + " " + description
                 )),
                 6,
