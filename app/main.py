@@ -494,11 +494,11 @@ def search_row_score(row: sqlite3.Row, grams: list[str], query: str) -> float:
     description = row["description"].casefold()
     content = row["content"].casefold()
     japanese_query = any(
-        "\\u3040" <= char <= "\\u30ff" or "\\u3400" <= char <= "\\u9fff"
+        chr(0x3040) <= char <= chr(0x30ff) or chr(0x3400) <= char <= chr(0x9fff)
         for char in query
     )
     has_japanese_kana = any(
-        "\\u3040" <= char <= "\\u30ff"
+        chr(0x3040) <= char <= chr(0x30ff)
         for char in title + " " + description + " " + content
     )
     total = max(1, len(grams))
