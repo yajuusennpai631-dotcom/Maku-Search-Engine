@@ -9,7 +9,10 @@ A lightweight, self-hostable web-page index and search API designed for AI agent
 - Track crawl queue states, priorities, leases, and per-domain pacing.
 - Automatically retrieve and cache robots.txt rules and sitemap declarations.
 - Discover URLs from XML sitemaps, RSS/Atom feeds, and HTML links.
-- Extract the page title, description, and readable body text.
+- Extract the page title, description, canonical URL, and readable body text.
+- Merge same-domain canonical duplicates into one indexed record.
+- Revalidate pages with ETag and Last-Modified conditional requests.
+- Remove old index records through an authenticated maintenance endpoint.
 - Search indexed pages with SQLite FTS5's trigram tokenizer.
 - Return compact JSON search results.
 - Expose health and index statistics endpoints.
@@ -44,7 +47,8 @@ The local database is created at `data/makusearch.db`. If `/data` exists, the ap
 - `POST /api/v1/crawler/seed` — enqueue a seed URL (requires `X-API-Key`)
 - `GET /api/v1/crawler/stats` — crawler queue statistics (requires `X-API-Key`)
 - `POST /api/v1/crawler/discover` — discover URLs from a seed page, sitemaps, and feeds (requires `X-API-Key`)
-- `POST /api/v1/crawler/run` — fetch and index queued pages (requires `X-API-Key`)
+- `POST /api/v1/crawler/run` — fetch and index queued pages with conditional revalidation (requires `X-API-Key`)
+- `POST /api/v1/maintenance/prune` — delete old indexed pages and their FTS records (requires `X-API-Key`)
 - `GET /docs` — interactive API documentation
 
 Set `MAKUSEARCH_API_KEY` before using the ingestion endpoint. Send the same value in the `X-API-Key` header. Search and read endpoints are public in this initial version.
@@ -73,6 +77,6 @@ Use one running application replica while SQLite is the database. Back up the pe
 
 The FTS5 trigram tokenizer supports substring matching, which is useful for Japanese text without spaces. Queries shorter than three characters use a slower SQL `LIKE` fallback. This is a first implementation, not a full Japanese morphological search engine.
 
-The crawler currently supports seed registration, URL normalization and deduplication, queue states, leases, per-domain pacing, robots.txt retrieval and 24-hour caching, sitemap discovery, RSS/Atom feed parsing, and HTML link discovery. Queued pages can be fetched and indexed in authenticated batches of up to 10 using `/api/v1/crawler/run`. This endpoint is manually triggered; a continuously running background scheduler is not enabled. Discovery is manually triggered through the authenticated API and is capped at 300 candidate URLs per request. It also does not yet include deduplication across different URLs, advanced ranking, or multi-worker write coordination. Only explicitly submitted pages are fetched. Fetching is limited to HTML responses up to 2 MiB.
+The crawler currently supports seed registration, URL normalization and deduplication, queue states, leases, per-domain pacing, robots.txt retrieval and 24-hour caching, sitemap discovery, RSS/Atom feed parsing, and HTML link discovery. Queued pages can be fetched and indexed in authenticated batches of up to 10 using `/api/v1/crawler/run`. This endpoint is manually triggered; a continuously running background scheduler is not enabled. Discovery is manually triggered through the authenticated API and is capped at 300 candidate URLs per request. It also does not yet include cross-domain canonical consolidation, advanced ranking, or multi-worker write coordination. Only explicitly submitted pages are fetched. Fetching is limited to HTML responses up to 2 MiB.
 
 The URL fetcher performs public-IP checks before requests and after redirects. As with ordinary hostname-based HTTP clients, DNS rebinding cannot be eliminated completely without pinning the validated address at the connection layer; do not expose ingestion to untrusted callers until that is addressed.
