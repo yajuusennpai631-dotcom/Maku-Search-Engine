@@ -150,6 +150,8 @@ class MakuSearchCoreTests(unittest.TestCase):
             "https://example.com/article?ref=two",
             "記事更新", "説明更新", "本文その二",
             canonical_url="https://example.com/article",
+            etag='"v2"',
+            last_modified="Thu, 22 Oct 2015 07:28:00 GMT",
         )
         with main.connect_db() as db:
             rows = db.execute("SELECT id, url, canonical_url, title, etag, last_modified FROM pages").fetchall()
@@ -158,8 +160,8 @@ class MakuSearchCoreTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["canonical_url"], "https://example.com/article")
         self.assertEqual(rows[0]["title"], "記事更新")
-        self.assertEqual(rows[0]["etag"], None)
-        self.assertEqual(rows[0]["last_modified"], None)
+        self.assertEqual(rows[0]["etag"], '"v2"')
+        self.assertEqual(rows[0]["last_modified"], "Thu, 22 Oct 2015 07:28:00 GMT")
         self.assertEqual(fts_count, 1)
 
     def test_canonical_url_rejects_cross_domain(self):
