@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+import ipaddress
 import os
 import re
 from urllib.parse import urlsplit, urlunsplit
@@ -24,9 +25,19 @@ def normalize_result_url(value: str) -> str | None:
         ):
             return None
         host = parsed.hostname.lower().rstrip(".")
-        if host in {"localhost", "localhost.localdomain"} or host.endswith(".localhost"):
+        if host in {"localhost", "localhost.localdomain"} or host.endswith((".localhost", ".local", ".internal")):
             return None
-        return urlunsplit((parsed.scheme.lower(), parsed.netloc, parsed.path or "/", parsed.query, ""))
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            address = None
+        if address is not None and not address.is_global:
+            return None
+        port = parsed.port
+        netloc = f"[{host}]" if ":" in host else host
+        if port is not None and port != (443 if parsed.scheme.lower() == "https" else 80):
+            netloc = f"{netloc}:{port}"
+        return urlunsplit((parsed.scheme.lower(), netloc, parsed.path or "/", parsed.query, ""))
     except ValueError:
         return None
 
