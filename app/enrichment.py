@@ -94,3 +94,24 @@ def content_quality_adjustment(title: str, content: str) -> float:
     if len(scripts) >= 3 and len(content) <= 4000:
         return -0.12
     return 0.0
+
+
+def multilingual_navigation_penalty(text: str) -> float:
+    if len(text) < 100:
+        return 0.0
+    scripts = set()
+    for character in text:
+        if not character.isalpha():
+            continue
+        try:
+            script = unicodedata.name(character).split(" ", 1)[0]
+        except ValueError:
+            continue
+        if script in {"HIRAGANA", "KATAKANA", "CJK"}:
+            script = "CJK"
+        scripts.add(script)
+        if len(scripts) >= 4:
+            return -0.25
+    if len(scripts) >= 3 and len(text) >= 180:
+        return -0.12
+    return 0.0
