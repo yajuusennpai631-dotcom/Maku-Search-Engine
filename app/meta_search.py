@@ -8,6 +8,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
+from app import enrichment
+
 
 class MetaSearchError(Exception):
     pass
@@ -75,13 +77,19 @@ def parse_results(payload: dict, limit: int) -> list[dict]:
             "snippet": description[:240],
             "fetched_at": "",
             "published_at": str(published) if published else "",
-            "score": round(1 / (len(results) + 1), 6),
+            "score": round(
+                max(0.0, 1 / (len(results) + 1) + enrichment.multilingual_navigation_penalty(
+                    title + " " + description
+                )),
+                6,
+            ),
             "source": "meta",
             "sources": ["meta"],
             "engine": clean_text(str(item.get("engine") or ""), 100),
         })
         if len(results) >= limit:
             break
+    results.sort(key=lambda item: item["score"], reverse=True)
     return results
 
 
