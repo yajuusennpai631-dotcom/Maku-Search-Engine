@@ -43,7 +43,8 @@ The local database is created at `data/makusearch.db`. If `/data` exists, the ap
 - `GET /api/v1/stats` — index and search counts
 - `POST /api/v1/crawler/seed` — enqueue a seed URL (requires `X-API-Key`)
 - `GET /api/v1/crawler/stats` — crawler queue statistics (requires `X-API-Key`)
-- `POST /api/v1/crawler/discover` — discover URLs from a seed page, sitemaps, and feeds (requires `X-API-Key`)\n- `POST /api/v1/crawler/run` — fetch and index queued pages (requires `X-API-Key`)
+- `POST /api/v1/crawler/discover` — discover URLs from a seed page, sitemaps, and feeds (requires `X-API-Key`)
+- `POST /api/v1/crawler/run` — fetch and index queued pages (requires `X-API-Key`)
 - `GET /docs` — interactive API documentation
 
 Set `MAKUSEARCH_API_KEY` before using the ingestion endpoint. Send the same value in the `X-API-Key` header. Search and read endpoints are public in this initial version.
