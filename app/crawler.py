@@ -535,3 +535,22 @@ async def discover_urls(
         "sitemaps": len(visited_sitemaps),
         "feeds": feeds_found,
     }
+
+
+
+def set_url_state(
+    db: sqlite3.Connection,
+    queue_id: int,
+    status: str,
+    error: str | None = None,
+) -> None:
+    if status not in {"blocked", "skipped"}:
+        raise ValueError("Unsupported terminal crawler status")
+    db.execute(
+        """
+        UPDATE crawl_queue
+        SET status=?, locked_until=NULL, last_error=?
+        WHERE id=?
+        """,
+        (status, error[:1000] if error else None, queue_id),
+    )
