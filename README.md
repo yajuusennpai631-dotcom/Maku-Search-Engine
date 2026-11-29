@@ -13,7 +13,9 @@ A lightweight, self-hostable web-page index and search API designed for AI agent
 - Merge same-domain canonical duplicates into one indexed record.
 - Revalidate pages with ETag and Last-Modified conditional requests.
 - Remove old index records through an authenticated maintenance endpoint.
-- Search indexed pages with SQLite FTS5's trigram tokenizer.
+- Search indexed pages with SQLite FTS5's trigram tokenizer, including a partial n-gram fallback when exact matching finds no results.
+- Rank results using title/description relevance, FTS5 relevance, and freshness.
+- Generate snippets around matching query text.
 - Return compact JSON search results.
 - Expose health and index statistics endpoints.
 - Block localhost, private, and non-public destination IP addresses during URL ingestion.
@@ -75,7 +77,7 @@ Use one running application replica while SQLite is the database. Back up the pe
 
 ## Search behavior and limitations
 
-The FTS5 trigram tokenizer supports substring matching, which is useful for Japanese text without spaces. Queries shorter than three characters use a slower SQL `LIKE` fallback. This is a first implementation, not a full Japanese morphological search engine.
+The FTS5 trigram tokenizer supports substring matching for Japanese text without spaces. When exact matching finds no results, search retries with individual character trigrams and ranks partial matches using title/description coverage, FTS5 relevance, and freshness. Snippets are generated around matching text. Queries shorter than three characters use a SQL `LIKE` fallback. This is not morphological analysis and does not provide synonym expansion.
 
 The crawler currently supports seed registration, URL normalization and deduplication, queue states, leases, per-domain pacing, robots.txt retrieval and 24-hour caching, sitemap discovery, RSS/Atom feed parsing, and HTML link discovery. Queued pages can be fetched and indexed in authenticated batches of up to 10 using `/api/v1/crawler/run`. This endpoint is manually triggered; a continuously running background scheduler is not enabled. Discovery is manually triggered through the authenticated API and is capped at 300 candidate URLs per request. It also does not yet include cross-domain canonical consolidation, advanced ranking, or multi-worker write coordination. Only explicitly submitted pages are fetched. Fetching is limited to HTML responses up to 2 MiB.
 
