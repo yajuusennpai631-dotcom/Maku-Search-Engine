@@ -124,6 +124,46 @@ class MakuSearchCoreTests(unittest.TestCase):
         self.assertNotIn("navigation_text", content)
         self.assertNotIn("footer_text", content)
 
+    def test_crawler_run_commits_robots_updates_before_saving_page(self):
+        with main.connect_db() as db:
+            main.crawler.enqueue_url(db, "https://example.com/article")
+
+        original_fetch = main.crawler.fetch_resource
+
+        async def fake_fetch_resource(
+            client,
+            start_url,
+            accept,
+            db=None,
+            respect_robots=False,
+            request_headers=None,
+            response_metadata=None,
+        ):
+            db.execute(
+                "UPDATE domains SET crawl_delay=6 WHERE domain='example.com'"
+            )
+            return (
+                start_url,
+                200,
+                "text/html",
+                "<html><head><title>巡回テスト</title></head>"
+                "<body><main>巡回で取得した本文です。</main></body></html>",
+            )
+
+        main.crawler.fetch_resource = fake_fetch_resource
+        try:
+            result = asyncio.run(
+                main.run_crawler(main.CrawlerRunRequest(batch_size=1))
+            )
+        finally:
+            main.crawler.fetch_resource = original_fetch
+
+        self.assertEqual(result["processed"], 1)
+        self.assertEqual(result["results"][0]["status"], "indexed")
+        with main.connect_db() as db:
+            count = db.execute("SELECT COUNT(*) FROM pages").fetchone()[0]
+        self.assertEqual(count, 1)
+
     def test_terminal_crawler_states_clear_processing_lease(self):
         with main.connect_db() as db:
             main.crawler.enqueue_url(db, "https://example.com/private")
