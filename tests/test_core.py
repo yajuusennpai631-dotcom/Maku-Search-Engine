@@ -2,6 +2,7 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi import HTTPException
 
@@ -356,6 +357,32 @@ class MakuSearchCoreTests(unittest.TestCase):
             count = db.execute("SELECT COUNT(*) FROM pages").fetchone()[0]
         self.assertEqual(second["duplicate_of"], first["id"])
         self.assertEqual(count, 2)
+
+
+    def test_extract_page_prefers_clean_trafilatura_text_over_navigation_heavy_fallback(self):
+        noisy_html = (
+            "<html><head><title>Wikipedia</title></head><body>"
+            + "<main>" + ("English Español Français Русский 日本語 中文 " * 80) + "</main>"
+            + "</body></html>"
+        )
+        clean_text = "日本についての百科事典の記事本文です。" * 8
+        with patch.object(main.trafilatura, "extract", return_value=clean_text):
+            _, _, content = main.extract_page(noisy_html)
+        self.assertEqual(content, clean_text)
+
+    def test_navigation_heavy_multilingual_content_gets_quality_penalty(self):
+        content = "English Español Français Русский العربية עברית 日本語 中文 한국어 " * 20
+        self.assertLess(
+            main.enrichment.content_quality_adjustment("Wikipedia", content),
+            0,
+        )
+
+    def test_normal_single_language_article_has_no_navigation_penalty(self):
+        content = "これは日本語で書かれた通常の記事本文です。" * 30
+        self.assertEqual(
+            main.enrichment.content_quality_adjustment("日本の記事", content),
+            0.0,
+        )
 
 if __name__ == "__main__":
     unittest.main()
