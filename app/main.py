@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
 import os
 import socket
 import sqlite3
@@ -334,10 +335,74 @@ def save_page(
     return {"id": page_id, "url": canonical, "title": title, "fetched_at": fetched_at}
 
 
+logger = logging.getLogger(__name__)
+
+
+async def crawler_worker() -> None:
+    seeds = [
+        value.strip()
+        for value in os.getenv("CRAWLER_SEED_URLS", "").split(",")
+        if value.strip()
+    ]
+    if not seeds:
+        return
+    try:
+        interval = int(os.getenv("CRAWLER_INTERVAL_SECONDS", "3600"))
+    except ValueError:
+        interval = 3600
+    interval = max(300, min(interval, 86400))
+    try:
+        batch_size = int(os.getenv("CRAWLER_BATCH_SIZE", "10"))
+    except ValueError:
+        batch_size = 10
+    batch_size = max(1, min(batch_size, 10))
+
+    while True:
+        for seed_url in seeds:
+            try:
+                normalized = crawler.normalize_url(seed_url)
+                await crawler.validate_public_host(normalized)
+                with connect_db() as db:
+                    crawler.enqueue_url(db, normalized, priority=100, depth=0)
+                db = connect_db()
+                try:
+                    discovery = await crawler.discover_urls(
+                        db, normalized, max_urls=50
+                    )
+                finally:
+                    db.close()
+                logger.info(
+                    "Crawler discovery completed: seed=%s queued=%s",
+                    normalized,
+                    discovery.get("queued", 0),
+                )
+            except Exception:
+                logger.exception("Crawler discovery failed for seed %s", seed_url)
+
+        try:
+            result = await run_crawler(CrawlerRunRequest(batch_size=batch_size))
+            logger.info(
+                "Crawler batch completed: processed=%s",
+                result.get("processed", 0),
+            )
+        except Exception:
+            logger.exception("Crawler batch failed")
+
+        await asyncio.sleep(interval)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     initialize_database()
-    yield
+    worker = asyncio.create_task(crawler_worker())
+    try:
+        yield
+    finally:
+        worker.cancel()
+        try:
+            await worker
+        except asyncio.CancelledError:
+            pass
 
 
 app = FastAPI(title=APP_NAME, version="0.1.0", lifespan=lifespan)
