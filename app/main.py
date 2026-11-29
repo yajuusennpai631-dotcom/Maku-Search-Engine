@@ -396,12 +396,19 @@ async def add_crawler_seed(request: CrawlerSeedRequest):
 async def discover_crawler_urls(request: CrawlerDiscoverRequest):
     try:
         url = crawler.normalize_url(request.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
         await crawler.validate_public_host(url)
-        return await crawler.discover_urls(
-            connect_db(), url, max_urls=request.max_urls
-        )
     except ValueError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    db = connect_db()
+    try:
+        return await crawler.discover_urls(db, url, max_urls=request.max_urls)
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    finally:
+        db.close()
 
 
 @app.get("/api/v1/crawler/stats", dependencies=[Depends(require_api_key)])
