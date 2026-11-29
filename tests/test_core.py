@@ -335,5 +335,27 @@ class MakuSearchCoreTests(unittest.TestCase):
         self.assertEqual([item["url"] for item in results], ["https://example.com/"])
 
 
+    def test_saved_page_records_detected_language(self):
+        page = main.save_page(
+            "https://example.com/japanese",
+            "日本語の記事",
+            "日本語の説明",
+            "これは日本語で書かれた検索対象の記事です。" * 20,
+        )
+        self.assertEqual(page["language"], "ja")
+
+    def test_near_duplicate_pages_are_flagged_not_deleted(self):
+        content = "これは重複判定を確認するための日本語本文です。" * 30
+        first = main.save_page(
+            "https://example.com/first", "記事A", "", content
+        )
+        second = main.save_page(
+            "https://example.com/second", "記事B", "", content
+        )
+        with main.connect_db() as db:
+            count = db.execute("SELECT COUNT(*) FROM pages").fetchone()[0]
+        self.assertEqual(second["duplicate_of"], first["id"])
+        self.assertEqual(count, 2)
+
 if __name__ == "__main__":
     unittest.main()
