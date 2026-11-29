@@ -567,9 +567,9 @@ def merge_search_results(internal: list[dict], external: list[dict], limit: int)
                 continue
             by_url[item["url"]] = len(merged)
             merged.append(item)
-            if len(merged) >= limit:
-                return merged
-    return merged
+        if len(merged) >= limit:
+            break
+    return merged[:limit]
 
 
 @app.get("/api/v1/search")
