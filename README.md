@@ -42,7 +42,7 @@ The local database is created at `data/makusearch.db`. If `/data` exists, the ap
 
 - `GET /` — service information
 - `GET /health` — database health check
-- `GET /api/v1/search?q=キーワード&limit=10` — search indexed pages
+- `GET /api/v1/search?q=キーワード&limit=10&mode=internal` — search using `internal`, `meta`, `hybrid`, or `auto` mode
 - `POST /api/v1/pages/fetch` — fetch and index one URL (requires `X-API-Key`)
 - `GET /api/v1/pages/{id}` — retrieve an indexed page
 - `GET /api/v1/stats` — index and search counts
@@ -53,7 +53,7 @@ The local database is created at `data/makusearch.db`. If `/data` exists, the ap
 - `POST /api/v1/maintenance/prune` — delete old indexed pages and their FTS records (requires `X-API-Key`)
 - `GET /docs` — interactive API documentation
 
-Set `MAKUSEARCH_API_KEY` before using the ingestion endpoint. Send the same value in the `X-API-Key` header. Search and read endpoints are public in this initial version.
+Set `SEARXNG_BASE_URL` to enable external meta-search (for example, `http://searxng:8080`). The SearXNG instance must allow the JSON output format. `SEARXNG_TIMEOUT_SECONDS` optionally sets the request timeout (1–20 seconds, default 8). `AUTO_META_MIN_RESULTS` optionally sets the result threshold for `auto` mode (default 5). Set `MAKUSEARCH_API_KEY` before using the ingestion endpoint. Send the same value in the `X-API-Key` header. Search and read endpoints are public in this initial version.
 
 Example:
 
@@ -82,3 +82,13 @@ The FTS5 trigram tokenizer supports substring matching for Japanese text without
 The crawler currently supports seed registration, URL normalization and deduplication, queue states, leases, per-domain pacing, robots.txt retrieval and 24-hour caching, sitemap discovery, RSS/Atom feed parsing, and HTML link discovery. Queued pages can be fetched and indexed in authenticated batches of up to 10 using `/api/v1/crawler/run`. This endpoint is manually triggered; a continuously running background scheduler is not enabled. Discovery is manually triggered through the authenticated API and is capped at 300 candidate URLs per request. It also does not yet include cross-domain canonical consolidation, advanced ranking, or multi-worker write coordination. Only explicitly submitted pages are fetched. Fetching is limited to HTML responses up to 2 MiB.
 
 The URL fetcher performs public-IP checks before requests and after redirects. As with ordinary hostname-based HTTP clients, DNS rebinding cannot be eliminated completely without pinning the validated address at the connection layer; do not expose ingestion to untrusted callers until that is addressed.
+
+
+## Search modes
+
+- `internal` (default) searches only the local SQLite index and preserves the original API behavior.
+- `meta` searches only the configured SearXNG instance. If SearXNG is unavailable or unconfigured, the API returns HTTP 502.
+- `hybrid` interleaves local and SearXNG results, removes duplicate URLs, and records both sources when the same URL appears in both.
+- `auto` searches the local index first and uses SearXNG when the local result count is below `AUTO_META_MIN_RESULTS`. If SearXNG fails, local results are still returned.
+
+SearXNG is an optional external adapter, not the crawler or the source of truth for the local index. The JSON API must be enabled in the SearXNG configuration. External requests use a bounded timeout and do not follow redirects.
