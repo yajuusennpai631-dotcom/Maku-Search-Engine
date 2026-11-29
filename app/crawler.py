@@ -14,7 +14,10 @@ def utc_now() -> datetime:
 
 
 def normalize_url(url: str) -> str:
-    parsed = urlsplit(url.strip())
+    try:
+        parsed = urlsplit(url.strip())
+    except ValueError as exc:
+        raise ValueError("Invalid URL") from exc
     if parsed.scheme.lower() not in {"http", "https"}:
         raise ValueError("Only HTTP and HTTPS URLs are supported")
     if not parsed.hostname or parsed.username or parsed.password:
@@ -23,7 +26,8 @@ def normalize_url(url: str) -> str:
         port = parsed.port
     except ValueError as exc:
         raise ValueError("Invalid URL port") from exc
-    if port not in (None, 80, 443):
+    default_port = 80 if parsed.scheme.lower() == "http" else 443
+    if port not in (None, default_port):
         raise ValueError("Non-standard ports are not allowed")
     host = parsed.hostname.lower().rstrip(".")
     if not host or host == "localhost" or host.endswith(".localhost"):
