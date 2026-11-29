@@ -77,9 +77,18 @@ def initialize_database() -> None:
             """
         )
         columns = {row["name"] for row in db.execute("PRAGMA table_info(pages)")}
-        for column in ("canonical_url", "etag", "last_modified", "last_checked_at", "language", "language_confidence", "duplicate_of"):
+        column_types = {
+            "canonical_url": "TEXT",
+            "etag": "TEXT",
+            "last_modified": "TEXT",
+            "last_checked_at": "TEXT",
+            "language": "TEXT NOT NULL DEFAULT 'und'",
+            "language_confidence": "REAL NOT NULL DEFAULT 0",
+            "duplicate_of": "INTEGER",
+        }
+        for column, column_type in column_types.items():
             if column not in columns:
-                db.execute(f"ALTER TABLE pages ADD COLUMN {column} TEXT")
+                db.execute(f"ALTER TABLE pages ADD COLUMN {column} {column_type}")
         db.execute("CREATE INDEX IF NOT EXISTS idx_pages_language ON pages(language)")
         db.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_pages_canonical_url "
