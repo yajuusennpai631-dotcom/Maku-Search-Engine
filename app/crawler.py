@@ -352,6 +352,8 @@ def sitemap_urls_from_robots(robots_txt: str, base_url: str) -> list[str]:
 
 
 def parse_sitemap(xml_text: str) -> tuple[list[str], list[str]]:
+    if "<!DOCTYPE" in xml_text.upper() or "<!ENTITY" in xml_text.upper():
+        return [], []
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError:
@@ -371,6 +373,8 @@ def parse_sitemap(xml_text: str) -> tuple[list[str], list[str]]:
 
 
 def parse_feed(xml_text: str, base_url: str) -> list[str]:
+    if "<!DOCTYPE" in xml_text.upper() or "<!ENTITY" in xml_text.upper():
+        return []
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError:
@@ -504,10 +508,13 @@ async def discover_urls(
                 except ValueError:
                     return None
 
-        for candidate in candidates:
+        candidate_batch = candidates[: max_urls * 3]
+        validated = await asyncio.gather(
+            *(validate_candidate(candidate) for candidate in candidate_batch)
+        )
+        for normalized in validated:
             if len(discovered) >= max_urls:
                 break
-            normalized = await validate_candidate(candidate)
             if normalized is None:
                 rejected += 1
                 continue
