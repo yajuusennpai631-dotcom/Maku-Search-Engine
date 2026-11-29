@@ -31,6 +31,7 @@ class MakuSearchCoreTests(unittest.TestCase):
         with main.connect_db() as db:
             main.crawler.enqueue_url(db, "https://example.com/a", priority=80)
             main.crawler.enqueue_url(db, "https://example.com/b", priority=70)
+            db.commit()
             first = main.crawler.claim_next_url(db)
             second = main.crawler.claim_next_url(db)
         self.assertIsNotNone(first)
