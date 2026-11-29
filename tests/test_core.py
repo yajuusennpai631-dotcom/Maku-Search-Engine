@@ -261,7 +261,7 @@ class MakuSearchCoreTests(unittest.TestCase):
             "記事の説明",
             ("冒頭の関係ない文章です。" * 30) + "ここに重要な検索対象の説明があります。" + ("末尾の文章です。" * 30),
         )
-        response = asyncio.run(main.search(q="検索対象", limit=10))
+        response = asyncio.run(main.search(q="検索対象", limit=10, mode="internal"))
         self.assertEqual(response["meta"]["result_count"], 1)
         self.assertIn("検索対象", response["results"][0]["snippet"])
         self.assertLess(len(response["results"][0]["snippet"]), 260)
