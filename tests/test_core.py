@@ -201,6 +201,45 @@ class MakuSearchCoreTests(unittest.TestCase):
         response = asyncio.run(main.search(q="日", limit=10))
         self.assertEqual(response["meta"]["result_count"], 1)
 
+    def test_search_falls_back_to_partial_japanese_ngrams(self):
+        main.save_page(
+            "https://example.com/weather",
+            "広島の天気予報",
+            "今日の天気",
+            "広島市の天気予報を掲載しています。",
+        )
+        response = asyncio.run(main.search(q="天気予報情報", limit=10))
+        self.assertEqual(response["meta"]["search_mode"], "partial")
+        self.assertEqual(response["meta"]["result_count"], 1)
+
+    def test_search_snippet_contains_matching_context(self):
+        main.save_page(
+            "https://example.com/article",
+            "長い記事",
+            "記事の説明",
+            ("冒頭の関係ない文章です。" * 30) + "ここに重要な検索対象の説明があります。" + ("末尾の文章です。" * 30),
+        )
+        response = asyncio.run(main.search(q="検索対象", limit=10))
+        self.assertEqual(response["meta"]["result_count"], 1)
+        self.assertIn("検索対象", response["results"][0]["snippet"])
+        self.assertLess(len(response["results"][0]["snippet"]), 260)
+
+    def test_search_prefers_query_in_title(self):
+        main.save_page(
+            "https://example.com/body",
+            "一般的な記事",
+            "説明",
+            "検索品質という言葉が本文にあります。",
+        )
+        main.save_page(
+            "https://example.com/title",
+            "検索品質の解説",
+            "説明",
+            "検索機能について説明します。",
+        )
+        response = asyncio.run(main.search(q="検索品質", limit=10))
+        self.assertEqual(response["results"][0]["url"], "https://example.com/title")
+
 
 if __name__ == "__main__":
     unittest.main()
