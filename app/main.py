@@ -100,6 +100,11 @@ class CrawlerSeedRequest(BaseModel):
     depth: int = Field(default=0, ge=0, le=100)
 
 
+class CrawlerDiscoverRequest(BaseModel):
+    url: str = Field(min_length=8, max_length=2048)
+    max_urls: int = Field(default=100, ge=1, le=300)
+
+
 class SearchResult(BaseModel):
     title: str
     url: str
@@ -385,6 +390,18 @@ async def add_crawler_seed(request: CrawlerSeedRequest):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"status": "queued" if added else "already_queued", "url": url}
+
+
+@app.post("/api/v1/crawler/discover", dependencies=[Depends(require_api_key)])
+async def discover_crawler_urls(request: CrawlerDiscoverRequest):
+    try:
+        url = crawler.normalize_url(request.url)
+        await crawler.validate_public_host(url)
+        return await crawler.discover_urls(
+            connect_db(), url, max_urls=request.max_urls
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.get("/api/v1/crawler/stats", dependencies=[Depends(require_api_key)])
