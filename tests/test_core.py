@@ -46,6 +46,45 @@ class MakuSearchCoreTests(unittest.TestCase):
             robots, "https://example.com/private/public/page", "MakuSearchBot"
         ))
 
+    def test_sitemap_parser_reads_namespaced_urlset(self):
+        xml = '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://example.com/a</loc></url></urlset>'
+        urls, nested = main.crawler.parse_sitemap(xml)
+        self.assertEqual(urls, ["https://example.com/a"])
+        self.assertEqual(nested, [])
+
+    def test_sitemap_parser_reads_sitemap_index(self):
+        xml = '<sitemapindex><sitemap><loc>https://example.com/map-1.xml</loc></sitemap></sitemapindex>'
+        urls, nested = main.crawler.parse_sitemap(xml)
+        self.assertEqual(urls, [])
+        self.assertEqual(nested, ["https://example.com/map-1.xml"])
+
+    def test_rss_parser_reads_item_links(self):
+        xml = '<rss><channel><item><link>https://example.com/post</link></item></channel></rss>'
+        self.assertEqual(
+            main.crawler.parse_feed(xml, "https://example.com/feed.xml"),
+            ["https://example.com/post"],
+        )
+
+    def test_atom_parser_reads_entry_links(self):
+        xml = '<feed xmlns="http://www.w3.org/2005/Atom"><entry><link href="/post"/></entry></feed>'
+        self.assertEqual(
+            main.crawler.parse_feed(xml, "https://example.com/feed.xml"),
+            ["https://example.com/post"],
+        )
+
+    def test_html_parser_finds_links_and_feed_alternates(self):
+        html = '<a href="/article">記事</a><link rel="alternate" type="application/rss+xml" href="/feed.xml">'
+        pages, feeds = main.crawler.parse_html_discovery(html, "https://example.com/")
+        self.assertEqual(pages, ["https://example.com/article"])
+        self.assertEqual(feeds, ["https://example.com/feed.xml"])
+
+    def test_robots_parser_finds_sitemap_directive(self):
+        robots = "User-agent: *\\nSitemap: /sitemap.xml"
+        self.assertEqual(
+            main.crawler.sitemap_urls_from_robots(robots, "https://example.com/"),
+            ["https://example.com/sitemap.xml"],
+        )
+
     def test_normalize_url_removes_fragment_and_normalizes_host(self):
         self.assertEqual(
             main.normalize_url("HTTPS://Example.COM/path#section"),
