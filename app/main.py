@@ -615,7 +615,8 @@ async def prune_index(request: PruneRequest):
     cutoff = (datetime.now(timezone.utc) - timedelta(days=request.older_than_days)).isoformat()
     with connect_db() as db:
         rows = db.execute(
-            "SELECT id FROM pages WHERE fetched_at < ? ORDER BY fetched_at ASC LIMIT ?",
+            "SELECT id FROM pages WHERE COALESCE(last_checked_at, fetched_at) < ? "
+            "ORDER BY COALESCE(last_checked_at, fetched_at) ASC LIMIT ?",
             (cutoff, request.limit),
         ).fetchall()
         page_ids = [row["id"] for row in rows]
