@@ -531,7 +531,7 @@ async def search(
                 """,
                 (pattern, pattern, pattern),
             ).fetchall()
-            if len(query) >= 3 and search_mode == "exact":
+            if len(query) >= 3:
                 search_mode = "substring"
 
         grams = search_ngrams(query) or [query.casefold()]
