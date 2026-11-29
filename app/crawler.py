@@ -424,6 +424,7 @@ async def discover_urls(
     ) as client:
         robots_txt, sitemap_urls = await get_robots(client, db, start_url)
         if not robots_allows(robots_txt, start_url, CRAWLER_USER_AGENT):
+            db.commit()
             return {
                 "source_url": start_url,
                 "queued": 0,
