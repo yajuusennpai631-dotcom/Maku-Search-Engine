@@ -1,0 +1,67 @@
+from __future__ import annotations
+
+import re
+import unicodedata
+
+from datasketch import MinHash
+from lingua import LanguageDetectorBuilder
+
+_detector = None
+_NUM_PERM = 64
+_SHINGLE_SIZE = 3
+
+
+def detect_language(text: str) -> tuple[str, float]:
+    global _detector
+    sample = " ".join(text.split())[:10000]
+    if len(sample) < 20:
+        return "und", 0.0
+    if _detector is None:
+        _detector = (
+            LanguageDetectorBuilder.from_all_languages()
+            .with_low_accuracy_mode()
+            .build()
+        )
+    try:
+        matches = _detector.compute_language_confidence_values(sample)
+    except (ValueError, RuntimeError):
+        return "und", 0.0
+    if not matches:
+        return "und", 0.0
+    language = matches[0].language.iso_code_639_1
+    if language is None:
+        return "und", float(matches[0].value)
+    return language.name.lower(), float(matches[0].value)
+
+
+def _minhash(text: str) -> MinHash | None:
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    normalized = re.sub(r"\\s+", " ", normalized)[:20000]
+    if len(normalized) < _SHINGLE_SIZE:
+        return None
+    signature = MinHash(num_perm=_NUM_PERM)
+    for index in range(len(normalized) - _SHINGLE_SIZE + 1):
+        signature.update(normalized[index:index + _SHINGLE_SIZE].encode("utf-8"))
+    return signature
+
+
+def find_near_duplicate(db, content: str, language: str) -> int | None:
+    if language == "und":
+        return None
+    current = _minhash(content)
+    if current is None:
+        return None
+    rows = db.execute(
+        """
+        SELECT id, content FROM pages
+        WHERE language=? AND length(content)>=?
+        ORDER BY fetched_at DESC
+        LIMIT 50
+        """,
+        (language, _SHINGLE_SIZE),
+    ).fetchall()
+    for row in rows:
+        candidate = _minhash(row["content"])
+        if candidate is not None and current.jaccard(candidate) >= 0.92:
+            return int(row["id"])
+    return None
