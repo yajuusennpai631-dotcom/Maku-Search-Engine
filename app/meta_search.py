@@ -47,8 +47,11 @@ def clean_text(value: str, max_length: int) -> str:
     return " ".join(value.split())[:max_length]
 
 
-def parse_results(payload: dict, limit: int) -> list[dict]:
+def parse_results(payload: dict, limit: int, query: str = "") -> list[dict]:
     raw_results = payload.get("results")
+    query_terms = list(dict.fromkeys(
+        re.findall(r"[^\\W_]+", query.casefold(), flags=re.UNICODE)
+    ))
     if not isinstance(raw_results, list):
         raise MetaSearchError("SearXNG returned an invalid response")
 
@@ -67,6 +70,13 @@ def parse_results(payload: dict, limit: int) -> list[dict]:
             continue
         seen.add(url)
         description = clean_text(str(item.get("content") or ""), 3000)
+        searchable_text = (title + " " + description).casefold()
+        matched_terms = [term for term in query_terms if term in searchable_text]
+        if query_terms and not matched_terms:
+            continue
+        relevance = len(matched_terms) / max(1, len(query_terms))
+        if query.casefold() in searchable_text:
+            relevance = min(1.0, relevance + 0.25)
         published = item.get("publishedDate")
         results.append({
             "title": title,
@@ -75,7 +85,7 @@ def parse_results(payload: dict, limit: int) -> list[dict]:
             "snippet": description[:240],
             "fetched_at": "",
             "published_at": str(published) if published else "",
-            "score": round(1 / (len(results) + 1), 6),
+            "score": round(relevance, 6),
             "source": "meta",
             "sources": ["meta"],
             "engine": clean_text(str(item.get("engine") or ""), 100),
@@ -129,4 +139,4 @@ async def search(query: str, limit: int) -> list[dict]:
 
     if not isinstance(payload, dict):
         raise MetaSearchError("SearXNG returned an invalid response")
-    return parse_results(payload, limit)
+    return parse_results(payload, limit, query)
