@@ -109,6 +109,35 @@ class MakuSearchCoreTests(unittest.TestCase):
         self.assertEqual(description, "説明文")
         self.assertIn("日本語の本文です。", content)
 
+    def test_extract_page_removes_navigation_and_scripts(self):
+        title, description, content = main.extract_page(
+            '<html><head><meta property="og:title" content="OGタイトル">'
+            '<meta property="og:description" content="OG説明">'
+            '<script>secret_script_text</script></head><body>'
+            '<nav>navigation_text</nav><main>本文テキスト</main>'
+            '<footer>footer_text</footer></body></html>'
+        )
+        self.assertEqual(title, "OGタイトル")
+        self.assertEqual(description, "OG説明")
+        self.assertIn("本文テキスト", content)
+        self.assertNotIn("secret_script_text", content)
+        self.assertNotIn("navigation_text", content)
+        self.assertNotIn("footer_text", content)
+
+    def test_terminal_crawler_states_clear_processing_lease(self):
+        with main.connect_db() as db:
+            main.crawler.enqueue_url(db, "https://example.com/private")
+            item = main.crawler.claim_next_url(db)
+            main.crawler.set_url_state(
+                db, item["id"], "blocked", "Disallowed by robots.txt"
+            )
+            row = db.execute(
+                "SELECT status, locked_until FROM crawl_queue WHERE id=?",
+                (item["id"],),
+            ).fetchone()
+        self.assertEqual(row["status"], "blocked")
+        self.assertIsNone(row["locked_until"])
+
     def test_saved_page_can_be_found_by_japanese_substring(self):
         main.save_page(
             "https://example.com/",
