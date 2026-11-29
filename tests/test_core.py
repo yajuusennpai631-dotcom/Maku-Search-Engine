@@ -20,6 +20,31 @@ class MakuSearchCoreTests(unittest.TestCase):
         main.database_path = self.original_database_path
         self.temp_dir.cleanup()
 
+    def test_crawler_queue_deduplicates_normalized_urls(self):
+        with main.connect_db() as db:
+            self.assertTrue(main.crawler.enqueue_url(db, "https://Example.com/a#top"))
+            self.assertFalse(main.crawler.enqueue_url(db, "https://example.com/a"))
+            count = db.execute("SELECT COUNT(*) FROM crawl_queue").fetchone()[0]
+        self.assertEqual(count, 1)
+
+    def test_crawler_claim_respects_domain_single_flight(self):
+        with main.connect_db() as db:
+            main.crawler.enqueue_url(db, "https://example.com/a", priority=80)
+            main.crawler.enqueue_url(db, "https://example.com/b", priority=70)
+            first = main.crawler.claim_next_url(db)
+            second = main.crawler.claim_next_url(db)
+        self.assertIsNotNone(first)
+        self.assertIsNone(second)
+
+    def test_robots_rules_are_respected(self):
+        robots = "User-agent: MakuSearchBot\\nDisallow: /private\\nAllow: /private/public"
+        self.assertFalse(main.crawler.robots_allows(
+            robots, "https://example.com/private/data", "MakuSearchBot"
+        ))
+        self.assertTrue(main.crawler.robots_allows(
+            robots, "https://example.com/private/public/page", "MakuSearchBot"
+        ))
+
     def test_normalize_url_removes_fragment_and_normalizes_host(self):
         self.assertEqual(
             main.normalize_url("HTTPS://Example.COM/path#section"),
