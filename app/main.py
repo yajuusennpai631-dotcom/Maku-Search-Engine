@@ -1,0 +1,368 @@
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import os
+import socket
+import sqlite3
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urljoin, urlsplit, urlunsplit
+
+import httpx
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from pydantic import BaseModel, Field
+from selectolax.parser import HTMLParser
+
+
+APP_NAME = "MakuSearch"
+USER_AGENT = "MakuSearchBot/0.1 (+https://github.com/yajuusennpai631-dotcom/Maku-Search-Engine)"
+MAX_HTML_BYTES = 2 * 1024 * 1024
+MAX_REDIRECTS = 5
+REQUEST_TIMEOUT = 15.0
+
+
+def database_path() -> Path:
+    configured = os.getenv("DATABASE_PATH")
+    if configured:
+        return Path(configured)
+    if Path("/data").is_dir():
+        return Path("/data/makusearch.db")
+    return Path("data/makusearch.db")
+
+
+def connect_db() -> sqlite3.Connection:
+    path = database_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(path, timeout=15)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA busy_timeout=15000")
+    return connection
+
+
+def initialize_database() -> None:
+    with connect_db() as db:
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL DEFAULT '',
+                content_hash TEXT NOT NULL DEFAULT '',
+                fetched_at TEXT NOT NULL
+            )
+            """
+        )
+        db.execute(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts
+            USING fts5(title, description, content, url, tokenize='trigram')
+            """
+        )
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS search_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                query TEXT NOT NULL,
+                result_count INTEGER NOT NULL,
+                elapsed_ms REAL NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+
+
+def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
+    expected = os.getenv("MAKUSEARCH_API_KEY")
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail="Page ingestion is disabled. Configure MAKUSEARCH_API_KEY.",
+        )
+    if x_api_key is None or not __import__("hmac").compare_digest(x_api_key, expected):
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+
+
+class FetchRequest(BaseModel):
+    url: str = Field(min_length=8, max_length=2048)
+
+
+class SearchResult(BaseModel):
+    title: str
+    url: str
+    description: str
+    snippet: str
+    fetched_at: str
+    score: float
+
+
+def normalize_url(url: str) -> str:
+    parsed = urlsplit(url.strip())
+    if parsed.scheme not in {"http", "https"}:
+        raise HTTPException(status_code=400, detail="Only HTTP and HTTPS URLs are supported")
+    if not parsed.hostname or parsed.username or parsed.password:
+        raise HTTPException(status_code=400, detail="Invalid URL")
+    if parsed.port not in (None, 80, 443):
+        raise HTTPException(status_code=400, detail="Non-standard ports are not allowed")
+    host = parsed.hostname.lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        raise HTTPException(status_code=400, detail="Local addresses are not allowed")
+    netloc = host
+    if ":" in host:
+        netloc = f"[{host}]"
+    if parsed.port:
+        netloc = f"{netloc}:{parsed.port}"
+    path = parsed.path or "/"
+    return urlunsplit((parsed.scheme.lower(), netloc, path, parsed.query, ""))
+
+
+async def validate_public_host(url: str) -> None:
+    host = urlsplit(url).hostname
+    if not host:
+        raise HTTPException(status_code=400, detail="Invalid URL")
+    try:
+        literal = ipaddress.ip_address(host)
+        addresses = [literal]
+    except ValueError:
+        try:
+            records = await asyncio.to_thread(
+                socket.getaddrinfo, host, None, type=socket.SOCK_STREAM
+            )
+        except socket.gaierror as exc:
+            raise HTTPException(status_code=502, detail="Host could not be resolved") from exc
+        addresses = [ipaddress.ip_address(record[4][0]) for record in records]
+    if not addresses or any(not address.is_global for address in addresses):
+        raise HTTPException(status_code=400, detail="Private or non-public network addresses are blocked")
+
+
+async def download_html(start_url: str) -> tuple[str, str]:
+    current_url = normalize_url(start_url)
+    timeout = httpx.Timeout(REQUEST_TIMEOUT)
+    async with httpx.AsyncClient(
+        timeout=timeout,
+        follow_redirects=False,
+        headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml"},
+    ) as client:
+        for redirect_count in range(MAX_REDIRECTS + 1):
+            await validate_public_host(current_url)
+            try:
+                async with client.stream("GET", current_url) as response:
+                    if response.is_redirect:
+                        location = response.headers.get("location")
+                        if not location or redirect_count >= MAX_REDIRECTS:
+                            raise HTTPException(status_code=502, detail="Too many or invalid redirects")
+                        current_url = normalize_url(urljoin(current_url, location))
+                        continue
+                    if response.status_code >= 400:
+                        raise HTTPException(
+                            status_code=502,
+                            detail=f"Source website returned HTTP {response.status_code}",
+                        )
+                    content_type = response.headers.get("content-type", "").lower()
+                    if "text/html" not in content_type and "application/xhtml+xml" not in content_type:
+                        raise HTTPException(status_code=415, detail="The URL did not return HTML")
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in response.aiter_bytes():
+                        total += len(chunk)
+                        if total > MAX_HTML_BYTES:
+                            raise HTTPException(status_code=413, detail="HTML exceeds the 2 MiB limit")
+                        chunks.append(chunk)
+                    encoding = response.encoding or "utf-8"
+                    try:
+                        html = b"".join(chunks).decode(encoding, errors="replace")
+                    except LookupError:
+                        html = b"".join(chunks).decode("utf-8", errors="replace")
+                    return current_url, html
+            except httpx.TimeoutException as exc:
+                raise HTTPException(status_code=504, detail="Source website timed out") from exc
+            except httpx.RequestError as exc:
+                raise HTTPException(status_code=502, detail="Could not fetch source website") from exc
+    raise HTTPException(status_code=502, detail="Redirect limit exceeded")
+
+
+def extract_page(html: str) -> tuple[str, str, str]:
+    parser = HTMLParser(html)
+    title_node = parser.css_first("title")
+    description_node = parser.css_first('meta[name="description"]')
+    title = title_node.text(strip=True) if title_node else ""
+    description = description_node.attributes.get("content", "").strip() if description_node else ""
+    body = parser.css_first("body")
+    content = body.text(separator=" ", strip=True) if body else parser.text(separator=" ", strip=True)
+    content = " ".join(content.split())
+    if len(content) > 500_000:
+        content = content[:500_000]
+    return title[:1000], description[:3000], content
+
+
+def save_page(url: str, title: str, description: str, content: str) -> dict:
+    import hashlib
+
+    fetched_at = datetime.now(timezone.utc).isoformat()
+    content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    with connect_db() as db:
+        existing = db.execute("SELECT id FROM pages WHERE url = ?", (url,)).fetchone()
+        if existing:
+            page_id = existing["id"]
+            db.execute(
+                """
+                UPDATE pages SET title=?, description=?, content=?, content_hash=?, fetched_at=?
+                WHERE id=?
+                """,
+                (title, description, content, content_hash, fetched_at, page_id),
+            )
+            db.execute("DELETE FROM pages_fts WHERE rowid = ?", (page_id,))
+        else:
+            cursor = db.execute(
+                """
+                INSERT INTO pages(url, title, description, content, content_hash, fetched_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (url, title, description, content, content_hash, fetched_at),
+            )
+            page_id = cursor.lastrowid
+        db.execute(
+            "INSERT INTO pages_fts(rowid, title, description, content, url) VALUES (?, ?, ?, ?, ?)",
+            (page_id, title, description, content, url),
+        )
+    return {"id": page_id, "url": url, "title": title, "fetched_at": fetched_at}
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    initialize_database()
+    yield
+
+
+app = FastAPI(title=APP_NAME, version="0.1.0", lifespan=lifespan)
+
+
+@app.get("/")
+async def root():
+    return {
+        "name": APP_NAME,
+        "version": app.version,
+        "description": "A lightweight web index and search API for AI agents.",
+        "docs": "/docs",
+    }
+
+
+@app.get("/health")
+async def health():
+    try:
+        with connect_db() as db:
+            db.execute("SELECT 1").fetchone()
+        return {"status": "ok", "database": "connected"}
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503, detail="Database unavailable") from exc
+
+
+@app.post("/api/v1/pages/fetch", dependencies=[Depends(require_api_key)])
+async def fetch_page(request: FetchRequest):
+    url = normalize_url(request.url)
+    final_url, html = await download_html(url)
+    title, description, content = extract_page(html)
+    if not content:
+        raise HTTPException(status_code=422, detail="No readable page content was found")
+    return {"status": "indexed", **save_page(final_url, title, description, content)}
+
+
+@app.get("/api/v1/search")
+async def search(
+    q: str = Query(min_length=1, max_length=200),
+    limit: int = Query(default=10, ge=1, le=50),
+):
+    import time
+
+    started = time.perf_counter()
+    query = q.strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Search query must not be empty")
+    with connect_db() as db:
+        if len(query) < 3:
+            pattern = f"%{query}%"
+            rows = db.execute(
+                """
+                SELECT id, title, url, description, content, fetched_at
+                FROM pages
+                WHERE title LIKE ? OR description LIKE ? OR content LIKE ?
+                ORDER BY fetched_at DESC LIMIT ?
+                """,
+                (pattern, pattern, pattern, limit),
+            ).fetchall()
+            results = [
+                {
+                    "title": row["title"],
+                    "url": row["url"],
+                    "description": row["description"],
+                    "snippet": row["content"][:240],
+                    "fetched_at": row["fetched_at"],
+                    "score": 0.0,
+                }
+                for row in rows
+            ]
+        else:
+            match_query = '"' + query.replace('"', '""') + '"'
+            try:
+                rows = db.execute(
+                    """
+                    SELECT p.title, p.url, p.description, p.content, p.fetched_at,
+                           bm25(pages_fts, 5.0, 2.0, 1.0, 3.0) AS rank
+                    FROM pages_fts
+                    JOIN pages AS p ON p.id = pages_fts.rowid
+                    WHERE pages_fts MATCH ?
+                    ORDER BY rank
+                    LIMIT ?
+                    """,
+                    (match_query, limit),
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Search query could not be parsed",
+                ) from exc
+            results = [
+                {
+                    "title": row["title"],
+                    "url": row["url"],
+                    "description": row["description"],
+                    "snippet": row["content"][:240],
+                    "fetched_at": row["fetched_at"],
+                    "score": round(-float(row["rank"]), 6),
+                }
+                for row in rows
+            ]
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        db.execute(
+            "INSERT INTO search_logs(query, result_count, elapsed_ms, created_at) VALUES (?, ?, ?, ?)",
+            (query, len(results), elapsed_ms, datetime.now(timezone.utc).isoformat()),
+        )
+    return {
+        "query": query,
+        "results": results,
+        "meta": {"result_count": len(results), "search_time_ms": round(elapsed_ms, 2)},
+    }
+
+
+@app.get("/api/v1/pages/{page_id}")
+async def get_page(page_id: int):
+    with connect_db() as db:
+        row = db.execute(
+            "SELECT id, url, title, description, content, fetched_at FROM pages WHERE id = ?",
+            (page_id,),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Page not found")
+    return dict(row)
+
+
+@app.get("/api/v1/stats")
+async def stats():
+    with connect_db() as db:
+        page_count = db.execute("SELECT COUNT(*) FROM pages").fetchone()[0]
+        search_count = db.execute("SELECT COUNT(*) FROM search_logs").fetchone()[0]
+    return {"indexed_pages": page_count, "search_requests": search_count}
