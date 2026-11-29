@@ -256,7 +256,9 @@ def extract_page(html: str) -> tuple[str, str, str]:
     )
     for node in parser.css(
         "script, style, noscript, template, svg, nav, header, footer, aside, "
-        "form, iframe, button"
+        "form, iframe, button, #p-lang, .mw-portlet-lang, .interlanguage, "
+        ".uls-menu, .uls-language-list, [class*='language-selector'], "
+        "[id*='language-selector']"
     ):
         node.decompose()
     main_content = parser.css_first("main") or parser.css_first("article")
@@ -491,6 +493,14 @@ def search_row_score(row: sqlite3.Row, grams: list[str], query: str) -> float:
     title = row["title"].casefold()
     description = row["description"].casefold()
     content = row["content"].casefold()
+    japanese_query = any(
+        chr(0x3040) <= char <= chr(0x30ff) or chr(0x3400) <= char <= chr(0x9fff)
+        for char in query
+    )
+    has_japanese_kana = any(
+        chr(0x3040) <= char <= chr(0x30ff)
+        for char in title + " " + description + " " + content
+    )
     total = max(1, len(grams))
     title_matches = sum(gram in title for gram in grams)
     description_matches = sum(gram in description for gram in grams)
@@ -517,6 +527,7 @@ def search_row_score(row: sqlite3.Row, grams: list[str], query: str) -> float:
         + bm25_score * 0.15
         + exact_title_bonus
         + exact_description_bonus
+        - (0.30 if japanese_query and not has_japanese_kana else 0.0)
     )
 
 
