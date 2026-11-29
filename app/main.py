@@ -731,6 +731,7 @@ async def run_crawler(request: CrawlerRunRequest):
                         request_headers=conditional_headers,
                         response_metadata=response_metadata,
                     )
+                    db.commit()
                     if status == 304:
                         with connect_db() as page_db:
                             page_db.execute(
