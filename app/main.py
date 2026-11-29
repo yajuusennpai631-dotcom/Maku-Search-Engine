@@ -17,7 +17,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 from selectolax.parser import HTMLParser
 
-from app import crawler, meta_search
+from app import crawler, enrichment, groq_rerank, meta_search
 
 
 APP_NAME = "MakuSearch"
@@ -61,7 +61,10 @@ def initialize_database() -> None:
                 canonical_url TEXT,
                 etag TEXT,
                 last_modified TEXT,
-                last_checked_at TEXT
+                last_checked_at TEXT,
+                language TEXT NOT NULL DEFAULT 'und',
+                language_confidence REAL NOT NULL DEFAULT 0,
+                duplicate_of INTEGER
             )
             """
         )
@@ -72,9 +75,10 @@ def initialize_database() -> None:
             """
         )
         columns = {row["name"] for row in db.execute("PRAGMA table_info(pages)")}
-        for column in ("canonical_url", "etag", "last_modified", "last_checked_at"):
+        for column in ("canonical_url", "etag", "last_modified", "last_checked_at", "language", "language_confidence", "duplicate_of"):
             if column not in columns:
                 db.execute(f"ALTER TABLE pages ADD COLUMN {column} TEXT")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_pages_language ON pages(language)")
         db.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_pages_canonical_url "
             "ON pages(canonical_url) WHERE canonical_url IS NOT NULL"
@@ -263,6 +267,17 @@ def extract_page(html: str) -> tuple[str, str, str]:
     body = main_content or parser.css_first("body")
     content = body.text(separator=" ", strip=True) if body else parser.text(separator=" ", strip=True)
     content = " ".join(content.split())
+    try:
+        extracted = trafilatura.extract(
+            html, include_comments=False, include_tables=True,
+            include_links=False, favor_precision=True,
+        )
+    except (ValueError, RuntimeError):
+        extracted = None
+    if extracted:
+        extracted = " ".join(extracted.split())
+        if len(extracted) >= min(40, max(1, len(content) // 4)):
+            content = extracted
     if len(content) > 500_000:
         content = content[:500_000]
     return title[:1000], description[:3000], content
@@ -281,6 +296,7 @@ def save_page(
 
     fetched_at = datetime.now(timezone.utc).isoformat()
     content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    language, language_confidence = enrichment.detect_language(content)
     canonical = canonical_url or url
     with connect_db() as db:
         existing_rows = db.execute(
@@ -304,35 +320,42 @@ def save_page(
                     f"DELETE FROM pages WHERE id IN ({placeholders})",
                     duplicate_ids,
                 )
+            duplicate_of = enrichment.find_near_duplicate(
+                db, content, language, exclude_id=page_id
+            )
             db.execute(
                 """
                 UPDATE pages
                 SET url=?, canonical_url=?, title=?, description=?, content=?,
                     content_hash=?, fetched_at=?, etag=?, last_modified=?,
-                    last_checked_at=?
+                    last_checked_at=?, language=?, language_confidence=?, duplicate_of=?
                 WHERE id=?
                 """,
                 (url, canonical, title, description, content, content_hash,
-                 fetched_at, etag, last_modified, fetched_at, page_id),
+                 fetched_at, etag, last_modified, fetched_at, language,
+                 language_confidence, duplicate_of, page_id),
             )
             db.execute("DELETE FROM pages_fts WHERE rowid = ?", (page_id,))
         else:
+            duplicate_of = enrichment.find_near_duplicate(db, content, language)
             cursor = db.execute(
                 """
                 INSERT INTO pages(
                     url, title, description, content, content_hash, fetched_at,
-                    canonical_url, etag, last_modified, last_checked_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    canonical_url, etag, last_modified, last_checked_at,
+                    language, language_confidence, duplicate_of
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (url, title, description, content, content_hash, fetched_at,
-                 canonical, etag, last_modified, fetched_at),
+                 canonical, etag, last_modified, fetched_at, language,
+                 language_confidence, duplicate_of),
             )
             page_id = cursor.lastrowid
         db.execute(
             "INSERT INTO pages_fts(rowid, title, description, content, url) VALUES (?, ?, ?, ?, ?)",
             (page_id, title, description, content, canonical),
         )
-    return {"id": page_id, "url": canonical, "title": title, "fetched_at": fetched_at}
+    return {"id": page_id, "url": canonical, "title": title, "fetched_at": fetched_at, "language": language, "duplicate_of": duplicate_of}
 
 
 logger = logging.getLogger(__name__)
@@ -487,7 +510,9 @@ def make_snippet(content: str, description: str, query: str, max_length: int = 2
     return snippet
 
 
-def search_row_score(row: sqlite3.Row, grams: list[str], query: str) -> float:
+def search_row_score(
+    row: sqlite3.Row, grams: list[str], query: str, query_language: str = "und"
+) -> float:
     title = row["title"].casefold()
     description = row["description"].casefold()
     content = row["content"].casefold()
@@ -509,6 +534,9 @@ def search_row_score(row: sqlite3.Row, grams: list[str], query: str) -> float:
         age_days = 365.0
     freshness = max(0.0, 1.0 - min(age_days, 365.0) / 365.0)
     bm25_score = min(1.0, max(0.0, -float(row["rank"])) * 100.0)
+    language_adjustment = 0.0
+    if query_language != "und":
+        language_adjustment = 0.10 if row["language"] == query_language else -0.08
     return (
         coverage * 0.45
         + title_coverage * 0.20
@@ -517,6 +545,7 @@ def search_row_score(row: sqlite3.Row, grams: list[str], query: str) -> float:
         + bm25_score * 0.15
         + exact_title_bonus
         + exact_description_bonus
+        + language_adjustment
     )
 
 
@@ -530,7 +559,7 @@ def search_internal(query: str, limit: int) -> tuple[list[dict], str]:
                 rows = db.execute(
                     """
                     SELECT p.id, p.title, COALESCE(p.canonical_url, p.url) AS url,
-                           p.description, p.content, p.fetched_at,
+                           p.description, p.content, p.fetched_at, p.language,
                            bm25(pages_fts, 5.0, 2.0, 1.0, 3.0) AS rank
                     FROM pages_fts
                     JOIN pages AS p ON p.id = pages_fts.rowid
@@ -578,7 +607,7 @@ def search_internal(query: str, limit: int) -> tuple[list[dict], str]:
             rows = db.execute(
                 """
                 SELECT id, title, COALESCE(canonical_url, url) AS url,
-                       description, content, fetched_at, 0.0 AS rank
+                       description, content, fetched_at, language, 0.0 AS rank
                 FROM pages
                 WHERE title LIKE ? OR description LIKE ? OR content LIKE ?
                 ORDER BY fetched_at DESC
@@ -590,10 +619,11 @@ def search_internal(query: str, limit: int) -> tuple[list[dict], str]:
                 search_mode = "substring"
 
         grams = search_ngrams(query) or [query.casefold()]
+        query_language, _ = enrichment.detect_language(query, min_length=2)
         ranked_rows = sorted(
             rows,
             key=lambda row: (
-                search_row_score(row, grams, query),
+                search_row_score(row, grams, query, query_language),
                 row["fetched_at"],
             ),
             reverse=True,
@@ -605,7 +635,7 @@ def search_internal(query: str, limit: int) -> tuple[list[dict], str]:
                 "description": row["description"],
                 "snippet": make_snippet(row["content"], row["description"], query),
                 "fetched_at": row["fetched_at"],
-                "score": round(search_row_score(row, grams, query), 6),
+                "score": round(search_row_score(row, grams, query, query_language), 6),
                 "source": "internal",
                 "sources": ["internal"],
             }
@@ -691,6 +721,9 @@ async def search(
     else:
         results = internal_results
         actual_mode = "auto_internal"
+
+    if results:
+        results = await groq_rerank.rerank_results(query, results)
 
     elapsed_ms = (time.perf_counter() - started) * 1000
     with connect_db() as db:
