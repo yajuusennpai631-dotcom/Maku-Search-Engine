@@ -2,6 +2,7 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi import HTTPException
 
@@ -167,6 +168,7 @@ class MakuSearchCoreTests(unittest.TestCase):
     def test_terminal_crawler_states_clear_processing_lease(self):
         with main.connect_db() as db:
             main.crawler.enqueue_url(db, "https://example.com/private")
+            db.commit()
             item = main.crawler.claim_next_url(db)
             main.crawler.set_url_state(
                 db, item["id"], "blocked", "Disallowed by robots.txt"
@@ -227,7 +229,7 @@ class MakuSearchCoreTests(unittest.TestCase):
             "説明文",
             "これは日本語の検索対象コンテンツです。",
         )
-        response = asyncio.run(main.search(q="検索対象", limit=10))
+        response = asyncio.run(main.search(q="検索対象", limit=10, mode="internal"))
         self.assertEqual(response["meta"]["result_count"], 1)
         self.assertEqual(response["results"][0]["url"], "https://example.com/")
 
@@ -248,7 +250,7 @@ class MakuSearchCoreTests(unittest.TestCase):
             "今日の天気",
             "広島市の天気予報を掲載しています。",
         )
-        response = asyncio.run(main.search(q="天気予報情報", limit=10))
+        response = asyncio.run(main.search(q="天気予報情報", limit=10, mode="internal"))
         self.assertEqual(response["meta"]["search_mode"], "partial")
         self.assertEqual(response["meta"]["result_count"], 1)
 
@@ -259,7 +261,7 @@ class MakuSearchCoreTests(unittest.TestCase):
             "記事の説明",
             ("冒頭の関係ない文章です。" * 30) + "ここに重要な検索対象の説明があります。" + ("末尾の文章です。" * 30),
         )
-        response = asyncio.run(main.search(q="検索対象", limit=10))
+        response = asyncio.run(main.search(q="検索対象", limit=10, mode="internal"))
         self.assertEqual(response["meta"]["result_count"], 1)
         self.assertIn("検索対象", response["results"][0]["snippet"])
         self.assertLess(len(response["results"][0]["snippet"]), 260)
@@ -293,6 +295,32 @@ class MakuSearchCoreTests(unittest.TestCase):
         self.assertEqual(results[0]["source"], "meta")
         self.assertEqual(results[0]["url"], "https://example.com/a")
 
+
+    def test_meta_search_demotes_multilingual_navigation_snippets(self):
+        payload = {
+            "results": [
+                {
+                    "title": "Википедия",
+                    "url": "https://be.wikipedia.org/wiki/Галоўная_старонка",
+                    "content": (
+                        "English Español Français Русский العربية עברית 日本語 中文 "
+                        "한국어 Português Nederlands Polski Svenska Tiếng Việt "
+                    ) * 3,
+                },
+                {
+                    "title": "NHK 日本放送協会",
+                    "url": "https://www.nhk.or.jp/",
+                    "content": "NHKの公式サイトです。日本のニュースや番組情報を掲載しています。",
+                },
+            ]
+        }
+        results = main.meta_search.parse_results(payload, 10)
+        self.assertEqual(results[0]["url"], "https://www.nhk.or.jp/")
+        self.assertLess(
+            next(item for item in results if "wikipedia.org" in item["url"])["score"],
+            next(item for item in results if "nhk.or.jp" in item["url"])["score"],
+        )
+
     def test_meta_search_parser_rejects_invalid_payload(self):
         with self.assertRaises(main.meta_search.MetaSearchError):
             main.meta_search.parse_results({"unexpected": []}, 10)
@@ -320,7 +348,7 @@ class MakuSearchCoreTests(unittest.TestCase):
             "説明文",
             "日本語の検索対象コンテンツです。",
         )
-        response = asyncio.run(main.search(q="検索対象", limit=10))
+        response = asyncio.run(main.search(q="検索対象", limit=10, mode="internal"))
         self.assertEqual(response["meta"]["mode"], "internal")
         self.assertEqual(response["meta"]["result_count"], 1)
 
@@ -334,6 +362,54 @@ class MakuSearchCoreTests(unittest.TestCase):
         results = main.meta_search.parse_results(payload, 10)
         self.assertEqual([item["url"] for item in results], ["https://example.com/"])
 
+
+    def test_saved_page_records_detected_language(self):
+        page = main.save_page(
+            "https://example.com/japanese",
+            "日本語の記事",
+            "日本語の説明",
+            "これは日本語で書かれた検索対象の記事です。" * 20,
+        )
+        self.assertEqual(page["language"], "ja")
+
+    def test_near_duplicate_pages_are_flagged_not_deleted(self):
+        content = "これは重複判定を確認するための日本語本文です。" * 30
+        first = main.save_page(
+            "https://example.com/first", "記事A", "", content
+        )
+        second = main.save_page(
+            "https://example.com/second", "記事B", "", content
+        )
+        with main.connect_db() as db:
+            count = db.execute("SELECT COUNT(*) FROM pages").fetchone()[0]
+        self.assertEqual(second["duplicate_of"], first["id"])
+        self.assertEqual(count, 2)
+
+
+    def test_extract_page_prefers_clean_trafilatura_text_over_navigation_heavy_fallback(self):
+        noisy_html = (
+            "<html><head><title>Wikipedia</title></head><body>"
+            + "<main>" + ("English Español Français Русский 日本語 中文 " * 80) + "</main>"
+            + "</body></html>"
+        )
+        clean_text = "日本についての百科事典の記事本文です。" * 8
+        with patch.object(main.trafilatura, "extract", return_value=clean_text):
+            _, _, content = main.extract_page(noisy_html)
+        self.assertEqual(content, clean_text)
+
+    def test_navigation_heavy_multilingual_content_gets_quality_penalty(self):
+        content = "English Español Français Русский العربية עברית 日本語 中文 한국어 " * 20
+        self.assertLess(
+            main.enrichment.content_quality_adjustment("Wikipedia", content),
+            0,
+        )
+
+    def test_normal_single_language_article_has_no_navigation_penalty(self):
+        content = "これは日本語で書かれた通常の記事本文です。" * 30
+        self.assertEqual(
+            main.enrichment.content_quality_adjustment("日本の記事", content),
+            0.0,
+        )
 
 if __name__ == "__main__":
     unittest.main()
