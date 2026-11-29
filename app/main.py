@@ -15,6 +15,8 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 from selectolax.parser import HTMLParser
 
+from app import crawler
+
 
 APP_NAME = "MakuSearch"
 USER_AGENT = "MakuSearchBot/0.1 (+https://github.com/yajuusennpai631-dotcom/Maku-Search-Engine)"
@@ -63,6 +65,7 @@ def initialize_database() -> None:
             USING fts5(title, description, content, url, tokenize='trigram')
             """
         )
+        crawler.initialize_schema(db)
         db.execute(
             """
             CREATE TABLE IF NOT EXISTS search_logs (
@@ -89,6 +92,12 @@ def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
 
 class FetchRequest(BaseModel):
     url: str = Field(min_length=8, max_length=2048)
+
+
+class CrawlerSeedRequest(BaseModel):
+    url: str = Field(min_length=8, max_length=2048)
+    priority: int = Field(default=50, ge=0, le=100)
+    depth: int = Field(default=0, ge=0, le=100)
 
 
 class SearchResult(BaseModel):
@@ -362,6 +371,33 @@ async def get_page(page_id: int):
     if row is None:
         raise HTTPException(status_code=404, detail="Page not found")
     return dict(row)
+
+
+@app.post("/api/v1/crawler/seed", dependencies=[Depends(require_api_key)])
+async def add_crawler_seed(request: CrawlerSeedRequest):
+    try:
+        url = crawler.normalize_url(request.url)
+        await crawler.validate_public_host(url)
+        with connect_db() as db:
+            added = crawler.enqueue_url(
+                db, url, priority=request.priority, depth=request.depth
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"status": "queued" if added else "already_queued", "url": url}
+
+
+@app.get("/api/v1/crawler/stats", dependencies=[Depends(require_api_key)])
+async def crawler_stats():
+    with connect_db() as db:
+        rows = db.execute(
+            "SELECT status, COUNT(*) AS count FROM crawl_queue GROUP BY status"
+        ).fetchall()
+        domains = db.execute("SELECT COUNT(*) FROM domains").fetchone()[0]
+    return {
+        "domains": domains,
+        "queue": {row["status"]: row["count"] for row in rows},
+    }
 
 
 @app.get("/api/v1/stats")
