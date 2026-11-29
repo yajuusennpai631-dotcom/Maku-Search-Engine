@@ -240,6 +240,50 @@ class MakuSearchCoreTests(unittest.TestCase):
         response = asyncio.run(main.search(q="検索品質", limit=10))
         self.assertEqual(response["results"][0]["url"], "https://example.com/title")
 
+    def test_meta_search_parser_filters_invalid_and_duplicate_urls(self):
+        payload = {
+            "results": [
+                {"title": "有効な結果", "url": "https://example.com/a", "content": "説明"},
+                {"title": "重複", "url": "https://example.com/a", "content": "重複"},
+                {"title": "危険なURL", "url": "javascript:alert(1)", "content": "除外"},
+            ]
+        }
+        results = main.meta_search.parse_results(payload, 10)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["source"], "meta")
+        self.assertEqual(results[0]["url"], "https://example.com/a")
+
+    def test_meta_search_parser_rejects_invalid_payload(self):
+        with self.assertRaises(main.meta_search.MetaSearchError):
+            main.meta_search.parse_results({"unexpected": []}, 10)
+
+    def test_hybrid_search_deduplicates_and_interleaves_sources(self):
+        internal = [
+            {"url": "https://example.com/a", "source": "internal", "sources": ["internal"]},
+            {"url": "https://example.com/b", "source": "internal", "sources": ["internal"]},
+        ]
+        external = [
+            {"url": "https://example.com/a", "source": "meta", "sources": ["meta"]},
+            {"url": "https://example.com/c", "source": "meta", "sources": ["meta"]},
+        ]
+        results = main.merge_search_results(internal, external, 10)
+        self.assertEqual([item["url"] for item in results], [
+            "https://example.com/a", "https://example.com/b", "https://example.com/c"
+        ])
+        self.assertEqual(results[0]["source"], "hybrid")
+        self.assertEqual(results[0]["sources"], ["internal", "meta"])
+
+    def test_internal_search_remains_default_and_works_without_searxng(self):
+        main.save_page(
+            "https://example.com/",
+            "検索テスト",
+            "説明文",
+            "日本語の検索対象コンテンツです。",
+        )
+        response = asyncio.run(main.search(q="検索対象", limit=10))
+        self.assertEqual(response["meta"]["mode"], "internal")
+        self.assertEqual(response["meta"]["result_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
