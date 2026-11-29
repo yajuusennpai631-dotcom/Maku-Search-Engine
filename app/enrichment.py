@@ -80,9 +80,12 @@ def content_quality_adjustment(title: str, content: str) -> float:
         if not character.isalpha():
             continue
         try:
-            scripts.add(unicodedata.name(character).split(" ", 1)[0])
+            script = unicodedata.name(character).split(" ", 1)[0]
         except ValueError:
             continue
+        if script in {"HIRAGANA", "KATAKANA", "CJK"}:
+            script = "CJK"
+        scripts.add(script)
         if len(scripts) >= 4:
             break
 
