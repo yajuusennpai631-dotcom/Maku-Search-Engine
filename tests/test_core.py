@@ -294,6 +294,32 @@ class MakuSearchCoreTests(unittest.TestCase):
         self.assertEqual(results[0]["source"], "meta")
         self.assertEqual(results[0]["url"], "https://example.com/a")
 
+
+    def test_meta_search_demotes_multilingual_navigation_snippets(self):
+        payload = {
+            "results": [
+                {
+                    "title": "Википедия",
+                    "url": "https://be.wikipedia.org/wiki/Галоўная_старонка",
+                    "content": (
+                        "English Español Français Русский العربية עברית 日本語 中文 "
+                        "한국어 Português Nederlands Polski Svenska Tiếng Việt "
+                    ) * 3,
+                },
+                {
+                    "title": "NHK 日本放送協会",
+                    "url": "https://www.nhk.or.jp/",
+                    "content": "NHKの公式サイトです。日本のニュースや番組情報を掲載しています。",
+                },
+            ]
+        }
+        results = main.meta_search.parse_results(payload, 10)
+        self.assertEqual(results[0]["url"], "https://www.nhk.or.jp/")
+        self.assertLess(
+            next(item for item in results if "wikipedia.org" in item["url"])["score"],
+            next(item for item in results if "nhk.or.jp" in item["url"])["score"],
+        )
+
     def test_meta_search_parser_rejects_invalid_payload(self):
         with self.assertRaises(main.meta_search.MetaSearchError):
             main.meta_search.parse_results({"unexpected": []}, 10)
