@@ -4,9 +4,21 @@ import asyncio
 import ipaddress
 import socket
 import sqlite3
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
+
+import httpx
+from selectolax.parser import HTMLParser
+
+
+CRAWLER_USER_AGENT = "MakuSearchBot"
+MAX_RESOURCE_BYTES = 2 * 1024 * 1024
+MAX_REDIRECTS = 5
+ROBOTS_CACHE_SECONDS = 86400
+MAX_SITEMAPS_PER_DISCOVERY = 10
+MAX_DISCOVERED_URLS = 300
 
 
 def utc_now() -> datetime:
@@ -219,10 +231,8 @@ def finish_url(
 
 
 def robots_allows(robots_txt: str, url: str, user_agent: str) -> bool:
-    parsed = urlsplit(url)
-    robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
     parser = RobotFileParser()
-    parser.set_url(robots_url)
+    parser.set_url(f"{urlsplit(url).scheme}://{urlsplit(url).netloc}/robots.txt")
     parser.parse(robots_txt.splitlines())
     return parser.can_fetch(user_agent, url)
 
@@ -245,3 +255,275 @@ def save_robots(
         """,
         (domain, robots_txt[:500_000], utc_now().isoformat(), delay),
     )
+
+
+async def fetch_resource(
+    client: httpx.AsyncClient,
+    start_url: str,
+    accept: str,
+) -> tuple[str, int, str, str]:
+    current_url = normalize_url(start_url)
+    for redirect_count in range(MAX_REDIRECTS + 1):
+        await validate_public_host(current_url)
+        try:
+            async with client.stream(
+                "GET",
+                current_url,
+                headers={"Accept": accept},
+                follow_redirects=False,
+            ) as response:
+                if response.is_redirect:
+                    location = response.headers.get("location")
+                    if not location or redirect_count >= MAX_REDIRECTS:
+                        raise ValueError("Too many or invalid redirects")
+                    current_url = normalize_url(urljoin(current_url, location))
+                    continue
+                content_type = response.headers.get("content-type", "").lower()
+                if response.status_code >= 400:
+                    return current_url, response.status_code, content_type, ""
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in response.aiter_bytes():
+                    total += len(chunk)
+                    if total > MAX_RESOURCE_BYTES:
+                        raise ValueError("Resource exceeds the 2 MiB limit")
+                    chunks.append(chunk)
+                encoding = response.encoding or "utf-8"
+                try:
+                    body = b"".join(chunks).decode(encoding, errors="replace")
+                except LookupError:
+                    body = b"".join(chunks).decode("utf-8", errors="replace")
+                return current_url, response.status_code, content_type, body
+        except httpx.TimeoutException as exc:
+            raise ValueError("Source website timed out") from exc
+        except httpx.RequestError as exc:
+            raise ValueError("Could not fetch source website") from exc
+    raise ValueError("Redirect limit exceeded")
+
+
+async def get_robots(
+    client: httpx.AsyncClient,
+    db: sqlite3.Connection,
+    url: str,
+) -> tuple[str, list[str]]:
+    parsed = urlsplit(url)
+    domain = parsed.hostname
+    now = utc_now()
+    row = db.execute(
+        "SELECT robots_txt, robots_fetched_at FROM domains WHERE domain=?",
+        (domain,),
+    ).fetchone()
+    if row and row["robots_txt"] is not None and row["robots_fetched_at"]:
+        try:
+            fetched_at = datetime.fromisoformat(row["robots_fetched_at"])
+            if (now - fetched_at).total_seconds() < ROBOTS_CACHE_SECONDS:
+                text = row["robots_txt"]
+                return text, sitemap_urls_from_robots(text, url)
+        except ValueError:
+            pass
+
+    robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
+    _, status, _, text = await fetch_resource(
+        client, robots_url, "text/plain,*/*;q=0.1"
+    )
+    if status in (401, 403):
+        text = "User-agent: *\nDisallow: /"
+    elif status in (404, 410):
+        text = ""
+    elif status >= 400:
+        raise ValueError(f"robots.txt temporarily unavailable (HTTP {status})")
+    parser = RobotFileParser()
+    parser.parse(text.splitlines())
+    delay = parser.crawl_delay(CRAWLER_USER_AGENT) or parser.crawl_delay("*")
+    save_robots(db, domain, text, float(delay) if delay else 5.0)
+    return text, sitemap_urls_from_robots(text, url)
+
+
+def sitemap_urls_from_robots(robots_txt: str, base_url: str) -> list[str]:
+    urls = []
+    for line in robots_txt.splitlines():
+        key, separator, value = line.partition(":")
+        if separator and key.strip().lower() == "sitemap":
+            try:
+                urls.append(normalize_url(urljoin(base_url, value.strip())))
+            except ValueError:
+                continue
+    return urls[:MAX_SITEMAPS_PER_DISCOVERY]
+
+
+def parse_sitemap(xml_text: str) -> tuple[list[str], list[str]]:
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return [], []
+    root_name = root.tag.rsplit("}", 1)[-1].lower()
+    locations = [
+        (element.text or "").strip()
+        for element in root.iter()
+        if element.tag.rsplit("}", 1)[-1].lower() == "loc"
+    ]
+    locations = [value for value in locations if value]
+    if root_name == "sitemapindex":
+        return [], locations[:MAX_DISCOVERED_URLS]
+    if root_name == "urlset":
+        return locations[:MAX_DISCOVERED_URLS], []
+    return [], []
+
+
+def parse_feed(xml_text: str, base_url: str) -> list[str]:
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+    links: list[str] = []
+    for element in root.iter():
+        name = element.tag.rsplit("}", 1)[-1].lower()
+        if name == "link":
+            href = element.attrib.get("href")
+            rel = element.attrib.get("rel", "alternate").lower()
+            if href and rel in {"alternate", "self"}:
+                links.append(urljoin(base_url, href))
+            elif element.text and element.text.strip():
+                links.append(urljoin(base_url, element.text.strip()))
+    return links[:MAX_DISCOVERED_URLS]
+
+
+def parse_html_discovery(html: str, base_url: str) -> tuple[list[str], list[str]]:
+    parser = HTMLParser(html)
+    page_urls: list[str] = []
+    feed_urls: list[str] = []
+    for node in parser.css("a[href]"):
+        href = node.attributes.get("href", "").strip()
+        if href:
+            page_urls.append(urljoin(base_url, href))
+    for node in parser.css('link[rel~="alternate"][href]'):
+        rel_type = node.attributes.get("type", "").lower()
+        if "rss" in rel_type or "atom" in rel_type:
+            feed_urls.append(urljoin(base_url, node.attributes["href"]))
+    return page_urls[:MAX_DISCOVERED_URLS], feed_urls[:20]
+
+
+async def discover_urls(
+    db: sqlite3.Connection,
+    start_url: str,
+    max_urls: int = MAX_DISCOVERED_URLS,
+) -> dict:
+    start_url = normalize_url(start_url)
+    max_urls = max(1, min(max_urls, MAX_DISCOVERED_URLS))
+    timeout = httpx.Timeout(15.0)
+    limits = httpx.Limits(max_connections=5, max_keepalive_connections=2)
+    discovered: set[str] = set()
+    rejected = 0
+    feeds_found = 0
+    sitemaps_found = 0
+    async with httpx.AsyncClient(
+        timeout=timeout,
+        limits=limits,
+        follow_redirects=False,
+        headers={"User-Agent": CRAWLER_USER_AGENT},
+    ) as client:
+        robots_txt, sitemap_urls = await get_robots(client, db, start_url)
+        if not robots_allows(robots_txt, start_url, CRAWLER_USER_AGENT):
+            return {
+                "source_url": start_url,
+                "queued": 0,
+                "rejected": 0,
+                "robots_blocked": True,
+                "sitemaps": 0,
+                "feeds": 0,
+            }
+
+        page_urls: list[str] = []
+        feed_urls: list[str] = []
+        sitemap_queue = list(sitemap_urls)
+        visited_sitemaps: set[str] = set()
+        sitemap_page_urls: list[str] = []
+        sitemap_limit = MAX_SITEMAPS_PER_DISCOVERY
+
+        while sitemap_queue and len(visited_sitemaps) < sitemap_limit:
+            sitemap_url = sitemap_queue.pop(0)
+            try:
+                sitemap_url = normalize_url(sitemap_url)
+                if sitemap_url in visited_sitemaps:
+                    continue
+                visited_sitemaps.add(sitemap_url)
+                sitemap_robots, _ = await get_robots(client, db, sitemap_url)
+                if not robots_allows(sitemap_robots, sitemap_url, CRAWLER_USER_AGENT):
+                    continue
+                _, status, content_type, body = await fetch_resource(
+                    client, sitemap_url, "application/xml,text/xml,*/*;q=0.1"
+                )
+                if status >= 400 or not body:
+                    continue
+                urls, nested = parse_sitemap(body)
+                sitemap_page_urls.extend(urls)
+                sitemap_queue.extend(nested[: sitemap_limit - len(visited_sitemaps)])
+                if "rss" in content_type or "atom" in content_type:
+                    feed_urls.extend(parse_feed(body, sitemap_url))
+            except ValueError:
+                rejected += 1
+
+        try:
+            _, status, content_type, html = await fetch_resource(
+                client, start_url, "text/html,application/xhtml+xml"
+            )
+            if status < 400 and html and (
+                "text/html" in content_type or "application/xhtml+xml" in content_type
+            ):
+                page_urls, feed_urls_from_html = parse_html_discovery(html, start_url)
+                feed_urls.extend(feed_urls_from_html)
+        except ValueError:
+            rejected += 1
+
+        feeds: list[str] = []
+        for feed_url in feed_urls[:20]:
+            try:
+                feed_url = normalize_url(feed_url)
+                feed_robots, _ = await get_robots(client, db, feed_url)
+                if not robots_allows(feed_robots, feed_url, CRAWLER_USER_AGENT):
+                    continue
+                _, status, _, body = await fetch_resource(
+                    client, feed_url, "application/rss+xml,application/atom+xml,application/xml,text/xml"
+                )
+                if status < 400 and body:
+                    feeds.extend(parse_feed(body, feed_url))
+                    feeds_found += 1
+            except ValueError:
+                rejected += 1
+
+        candidates = sitemap_page_urls + page_urls + feeds
+        semaphore = asyncio.Semaphore(10)
+
+        async def validate_candidate(candidate: str) -> str | None:
+            async with semaphore:
+                try:
+                    normalized = normalize_url(candidate)
+                    await validate_public_host(normalized)
+                    return normalized
+                except ValueError:
+                    return None
+
+        for candidate in candidates:
+            if len(discovered) >= max_urls:
+                break
+            normalized = await validate_candidate(candidate)
+            if normalized is None:
+                rejected += 1
+                continue
+            if normalized == start_url:
+                continue
+            discovered.add(normalized)
+
+    queued = 0
+    for url in discovered:
+        if enqueue_url(db, url, priority=50, depth=1):
+            queued += 1
+    db.commit()
+    return {
+        "source_url": start_url,
+        "queued": queued,
+        "rejected": rejected,
+        "robots_blocked": False,
+        "sitemaps": len(visited_sitemaps),
+        "feeds": feeds_found,
+    }
