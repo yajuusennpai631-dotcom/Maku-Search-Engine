@@ -36,7 +36,7 @@ def detect_language(text: str, min_length: int = 20) -> tuple[str, float]:
 
 def _minhash(text: str) -> MinHash | None:
     normalized = unicodedata.normalize("NFKC", text).casefold()
-    normalized = re.sub(r"\\s+", " ", normalized)[:20000]
+    normalized = re.sub(r"\s+", " ", normalized)[:20000]
     if len(normalized) < _SHINGLE_SIZE:
         return None
     signature = MinHash(num_perm=_NUM_PERM)
@@ -45,7 +45,9 @@ def _minhash(text: str) -> MinHash | None:
     return signature
 
 
-def find_near_duplicate(\n    db, content: str, language: str, exclude_id: int | None = None\n) -> int | None:
+def find_near_duplicate(
+    db, content: str, language: str, exclude_id: int | None = None
+) -> int | None:
     if language == "und":
         return None
     current = _minhash(content)
